@@ -20,7 +20,6 @@
         "doctrine/collections": "^3.1",
         "psr/http-message": "^2.0",
         "psr/http-factory": "^1.0",
-        "symfony/validator": "^8.0",
         "willdurand/negotiation": "^3.0"
     },
     "require-dev": {
@@ -29,7 +28,11 @@
         "nyholm/psr7": "^1.8",
         "doctrine/dbal": "^4.0",
         "symfony/cache": "^8.0",
+        "symfony/validator": "^8.0",
         "phpstan/phpstan-phpunit": "^2.0"
+    },
+    "suggest": {
+        "symfony/validator": "To validate entities before persisting them, as the documented controller does"
     },
     "autoload": {
         "psr-4": {
