@@ -131,7 +131,7 @@ final class RowTransformer
     private function linkage(ResourceSchema $schema, string $relName, mixed $id): array
     {
         $mapping = $schema->metadata()->getAssociationMapping($relName);
-        $targetKey = $this->schemas->of($mapping['targetEntity'])->resourceKey($relName);
+        $targetKey = $this->schemas->of($mapping['targetEntity'])->resourceKey();
 
         return ['type' => $targetKey, 'id' => (string) $id];
     }

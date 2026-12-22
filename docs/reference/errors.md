@@ -35,6 +35,8 @@ between releases; the code is not.
 | `InclusionUnrecognized` | 400 | `INCLUSION_UNRECOGNIZED` | `parameter: include` |
 | `FieldUnrecognized` | 400 | `FIELD_UNRECOGNIZED` | `parameter: fields` |
 | `ResourceTypeConflict` | 409 | `RESOURCE_TYPE_CONFLICT` | `pointer: /data/type` |
+| `ResourceIdConflict` | 409 | `RESOURCE_ID_CONFLICT` | `pointer: /data/id`, or `/data` when it is missing |
+| `ClientGeneratedIdUnsupported` | 403 | `CLIENT_GENERATED_ID_UNSUPPORTED` | `pointer: /data/id` |
 | `LidUnresolved` | 400 | `LID_UNRESOLVED` | the identifier's pointer, when known |
 | `LidConflict` | 400 | `LID_CONFLICT` | the identifier's pointer, when known |
 | `OperationMalformed` | 400 | `ATOMIC_OPERATION_MALFORMED` | `pointer` into `atomic:operations` |
@@ -56,9 +58,10 @@ message.
 `InclusionUnrecognized` for an `include` path that names an unknown
 relationship, nests too deeply, or nests through a to-many. `JsonApiUrlParser`
 raises `QueryParamMalformed` for a `fields`, `include` or `sort` value that is
-not a comma-separated string, and — when constructed with
-`rejectUnknownQueryParams: true` — for any query parameter the endpoint does
-not process. `JsonApiRequestDeserializer` — and so
+not a comma-separated string, for a sort field the resource does not expose,
+and for any query parameter the endpoint does not process (unless constructed
+with `rejectUnknownQueryParams: false`), and `InclusionUnrecognized` for an
+unknown `include`. `JsonApiRequestDeserializer` — and so
 `InputNormalizer` — raises `ResourceTypeConflict` when a JSON:API body carries
 no `type`, or one other than the endpoint's; the specification requires a 409
 there rather than a 400. It raises `LidUnresolved` for a relationship

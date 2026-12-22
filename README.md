@@ -20,8 +20,9 @@ A PHP implementation of the [JSON:API](https://jsonapi.org/) specification for D
 - Doctrine ORM integration
 - Flexible filtering system with custom filter support
 - Sorting, pagination, and sparse fieldsets
-- Relationship handling (to-one and to-many)
-- Validation support via Symfony Validator
+- Relationship handling (to-one and to-many) and compound documents. The optional
+  `/relationships/…` endpoints are not part of it
+- Works with any validator; the documented controller uses Symfony Validator
 - PSR-7 HTTP message interfaces
 
 ## Installation

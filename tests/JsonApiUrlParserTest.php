@@ -2,6 +2,7 @@
 
 namespace Spline\JsonApi\Tests;
 
+use Spline\JsonApi\Exception\JsonApiExceptionInterface;
 use Spline\JsonApi\Exception\QueryParamMalformed;
 use Spline\JsonApi\JsonApiQueryParams;
 use Spline\JsonApi\JsonApiUrlParser;
@@ -23,7 +24,7 @@ class JsonApiUrlParserTest extends TestCase
         ]);
     }
 
-    public function testParsesValidParamsAndIgnoresInvalidOnes(): void
+    public function testParsesTheParametersOfARequest(): void
     {
         $request = (new ServerRequest('GET', '/posts'))
             ->withQueryParams([
@@ -34,17 +35,13 @@ class JsonApiUrlParserTest extends TestCase
                     'title' => 'Hello',
                     'not_allowed' => 'value'
                 ],
-                'include' => 'author,invalid_rel',
-                'sort'    => 'title,-invalid_sort',
+                'include' => 'author',
+                'sort'    => 'title',
                 'page'    => [
                     'number' => '2',
                     'size'   => '20'
                 ],
-                'group'   => 'author,invalid_group',
-                'having'  => [
-                    'query' => 'title = foo', // valid format
-                    'bindings' => ['foo']
-                ]
+                'groupBy' => 'author',
             ])
             ->withAttribute('id', '123');
 
@@ -70,14 +67,20 @@ class JsonApiUrlParserTest extends TestCase
         // Only allowed group fields kept
         $this->assertSame(['author'], $params->group);
 
-        // Having clause remains
-        $this->assertSame([
-            'query' => 'title = foo',
-            'bindings' => ['foo']
-        ], $params->having);
-
         // ID from route
         $this->assertSame('123', $params->id);
+    }
+
+    /** A HAVING condition is SQL text, so a client never supplies one. */
+    public function testHavingIsNotAParameterAClientCanSend(): void
+    {
+        $parser = new JsonApiUrlParser($this->config());
+        $request = (new ServerRequest('GET', '/posts'))
+            ->withQueryParams(['having' => ['query' => 'COUNT(*) > 1']]);
+
+        $this->expectException(QueryParamMalformed::class);
+
+        $parser->parse($request, 'App\\Entity\\Post');
     }
 
     public function testEmptyQueryParamsReturnsDefaults(): void
@@ -355,7 +358,9 @@ class JsonApiUrlParserTest extends TestCase
 
         $params = $this->parserWithAuthors()->parse($request, 'App\\Entity\\Post');
 
-        $this->assertSame([], $params->sparseFields);
+        // An unknown type is ignored. For a known one, none of the requested
+        // fields exist, and the client must not get others instead.
+        $this->assertSame(['authors' => []], $params->sparseFields);
     }
 
     // ── Malformed parameter shapes ────────────────────────────────────────
@@ -429,7 +434,7 @@ class JsonApiUrlParserTest extends TestCase
             'include' => 'author',
             'sort' => 'title',
             'page' => ['number' => '1'],
-            'group' => 'title',
+            'groupBy' => 'title',
         ]);
 
         $this->assertSame(['title'], $parser->parse($request, 'App\\Entity\\Post')->fields);
@@ -437,7 +442,7 @@ class JsonApiUrlParserTest extends TestCase
 
     public function testCustomParamListReplacesTheDefault(): void
     {
-        $parser = new JsonApiUrlParser($this->config(), rejectUnknownQueryParams: true, customQueryParams: ['cacheBust']);
+        $parser = new JsonApiUrlParser($this->config(), customQueryParams: ['cacheBust']);
 
         $this->assertSame(
             [],
@@ -445,14 +450,70 @@ class JsonApiUrlParserTest extends TestCase
         );
 
         $this->expectException(QueryParamMalformed::class);
-        $parser->parse((new ServerRequest('GET', '/posts'))->withQueryParams(['group' => 'title']), 'App\\Entity\\Post');
+        $parser->parse((new ServerRequest('GET', '/posts'))->withQueryParams(['groupBy' => 'title']), 'App\\Entity\\Post');
     }
 
-    public function testUnknownQueryParamsAreIgnoredByDefault(): void
+    public function testUnknownQueryParamsCanBeTolerated(): void
     {
-        $request = (new ServerRequest('GET', '/posts'))->withQueryParams(['utm_source' => 'x']);
+        $request = (new ServerRequest('GET', '/posts'))->withQueryParams(['utm_source' => 'x', 'having' => ['query' => 'COUNT(*) > 1']]);
 
-        $this->assertSame([], $this->parser->parse($request, 'App\\Entity\\Post')->filter);
+        $params = (new JsonApiUrlParser($this->config(), rejectUnknownQueryParams: false))->parse($request, 'App\\Entity\\Post');
+
+        $this->assertSame([], $params->filter);
+        $this->assertSame(['query' => '', 'bindings' => []], $params->having);
+    }
+
+    /**
+     * @param array<string, mixed> $query
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('requestsTheServerCannotFollow')]
+    public function testARequestTheServerCannotFollowIsA400(array $query, string $parameter): void
+    {
+        try {
+            $this->parser->parse((new ServerRequest('GET', '/posts'))->withQueryParams($query), 'App\\Entity\\Post');
+            $this->fail('Expected a 400.');
+        } catch (JsonApiExceptionInterface $e) {
+            $this->assertSame(400, $e->getStatus());
+            $this->assertSame(['parameter' => $parameter], $e->getSource());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, string}>
+     */
+    public static function requestsTheServerCannotFollow(): iterable
+    {
+        yield 'unknown include' => [['include' => 'author,nope'], 'include'];
+        yield 'unknown sort' => [['sort' => 'title,-nope'], 'sort'];
+        yield 'unknown grouping' => [['groupBy' => 'nope'], 'groupBy'];
+        yield 'a family the specification keeps for itself' => [['group' => 'title'], 'group'];
+        yield 'unknown parameter' => [['utm_source' => 'x'], 'utm_source'];
+    }
+
+    public function testANestedIncludePathSurvivesParsing(): void
+    {
+        $request = (new ServerRequest('GET', '/posts'))->withQueryParams(['include' => 'comments.author']);
+
+        $this->assertSame(['comments.author'], $this->parser->parse($request, 'App\\Entity\\Post')->include);
+    }
+
+    public function testAFieldsetMayNameRelationshipsOrNothing(): void
+    {
+        $fields = fn (string $list): array => $this->parser->parse(
+            (new ServerRequest('GET', '/posts'))->withQueryParams(['fields' => ['posts' => $list]]),
+            'App\\Entity\\Post',
+        )->sparseFields;
+
+        $this->assertSame(['posts' => ['title', 'comments']], $fields('title,comments'));
+        $this->assertSame(['posts' => []], $fields(''));
+    }
+
+    public function testThePageSizeIsCapped(): void
+    {
+        $request = (new ServerRequest('GET', '/posts'))->withQueryParams(['page' => ['size' => '100000']]);
+
+        $this->assertSame(100, $this->parser->parse($request, 'App\\Entity\\Post')->page['size']);
+        $this->assertSame(500, (new JsonApiUrlParser($this->config(), maxPageSize: 500))->parse($request, 'App\\Entity\\Post')->page['size']);
     }
 
     /**

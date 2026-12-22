@@ -50,7 +50,7 @@ public function setAttributes(array $attributes): self
 public function setAttribute(string $name, $value): self
 public function setRelationships(array $relationships): self
 public function setToOneRelationship(string $name, ?ResourceIdentifierObject $related, array $links = []): self
-public function setToManyRelationship(string $name, array $related, array $links = []): self
+public function setToManyRelationship(string $name, ?array $related, array $links = []): self
 public function setLinks(array $links): self
 public function setMeta(array $meta): self
 public function getType(): string
@@ -64,6 +64,8 @@ $resource = (new ResourceObject('articles', '1'))
     ->setAttributes(['title' => 'Hello'])
     ->setToOneRelationship('author', new ResourceIdentifierObject('authors', '7'));
 ```
+
+`id`, `type` and `lid` are refused as attribute and relationship names: they are members of the resource object itself. Pass `null` to `setToManyRelationship()` when the linkage was not loaded and only links are given; an empty array tells the client that nothing is related.
 
 ## ResourceIdentifierObject
 
@@ -140,8 +142,8 @@ $document->setErrors([$error]);
 A collection of **static** helpers for building response arrays and parsing query parameters. There is no instance to construct and no `serialize()` method — call the static methods directly.
 
 ```php
-public static function serializeResource(array $data, ?string $type = null, array $meta = [], array $included = []): array
-public static function serializeCollection(array $data, int $total, int $currentPage = 1, int $perPage = 25, ?string $type = null, array $meta = [], array $included = [], ?string $baseUrl = null): array
+public static function serializeResource(array $data, ?string $type = null, array $meta = [], ?array $included = null): array
+public static function serializeCollection(array $data, int $total, int $currentPage = 1, int $perPage = 25, ?string $type = null, array $meta = [], ?array $included = null, ?string $baseUrl = null): array
 public static function parsePaginationParams(array $queryParams): array   // ['number' => int, 'size' => int], size capped at 100
 public static function parseFilterParams(array $queryParams): array
 public static function parseSortParams(array $queryParams): array         // ['field' => 'ASC'|'DESC']

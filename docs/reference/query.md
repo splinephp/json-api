@@ -7,11 +7,20 @@ Namespace: `Spline\JsonApi`
 Turns a PSR-7 request into a validated `JsonApiQueryParams`, using the resource config's `fields` / `relationships` as allow-lists.
 
 ```php
-public function __construct(array $config, bool $rejectUnknownQueryParams = false, array $customQueryParams = self::CUSTOM_QUERY_PARAMS)
+public function __construct(array $config, bool $rejectUnknownQueryParams = true, array $customQueryParams = self::CUSTOM_QUERY_PARAMS, int $maxPageSize = 100)
 public function parse(ServerRequestInterface $request, string $entityClass): JsonApiQueryParams
 ```
 
-`parse()` reads `fields[type]`, `filter`, `include`, `sort`, `page[number]` / `page[size]`, `group`, `having`, and the route attribute `id`. It throws `InvalidArgumentException` if `$entityClass` is not in the config. Sort fields and filter keys outside `fields` are silently dropped. Note an asymmetry: a sort field is snake_case-converted before it is checked (`?sort=published_at` matches the `publishedAt` field), while `group` is not — `?group=published_at` is dropped where `?group=publishedAt` is kept. Only known operators survive: the standard set (`eq`, `neq`, `not`, `gt`, `gte`, `lt`, `lte`, `like`, `in`, `null`, `not_null`) plus the `DateFilter` range operators (`after`, `before`, `strictly_after`, `strictly_before`).
+`parse()` reads `fields[type]`, `filter`, `include`, `sort`, `page[number]` / `page[size]`, `groupBy`, and the route attribute `id`. It throws `InvalidArgumentException` if `$entityClass` is not in the config.
+
+What a client sends is checked as the specification requires:
+
+- An `include` whose first segment is not in `relationships` throws `InclusionUnrecognized` (400). The query builder checks the rest of a dotted path.
+- A `sort` or `groupBy` field outside `fields` throws `QueryParamMalformed` (400). A sort field may be snake_case (`?sort=published_at` matches `publishedAt`); a `groupBy` field may not.
+- Any other parameter throws `QueryParamMalformed` (400), `having` among them, since that would be SQL text from the client. Pass `rejectUnknownQueryParams: false` to tolerate them, or name your own in `$customQueryParams`.
+- A `page[size]` above `$maxPageSize` is reduced to it.
+
+The specification leaves filtering to the server. Filter keys outside `fields` are dropped, and only known operators survive: the standard set (`eq`, `neq`, `not`, `gt`, `gte`, `lt`, `lte`, `like`, `in`, `null`, `not_null`) plus the `DateFilter` range operators (`after`, `before`, `strictly_after`, `strictly_before`).
 
 ## JsonApiQueryParams
 
@@ -90,13 +99,13 @@ Return shape depends on the operation:
 | `delete` | `['status' => 'deleted', 'id' => ...]`; `['data' => null]` when nothing matched — a missing id and an out-of-scope one are deliberately indistinguishable |
 | any, after `debug()` | `['query' => string, 'bindings' => array]` |
 
-`included` is always present on `index` and `show` (empty when nothing was included). Each row is `['id' => ..., 'attributes' => [...], 'relationships' => [...]]`; `relationships` carries linkage for every configured to-many whether or not it was included, and for any to-one whose foreign key was selected.
+`included` is always present on `index` and `show` (empty when nothing was included); a response should carry it only when the request had an `include`. Each row is `['id' => ..., 'attributes' => [...], 'relationships' => [...]]`; `relationships` carries linkage for every configured to-many whether or not it was included, and for any to-one whose foreign key was selected.
 
 **Pagination is unconditional.** Without `page()` the builder uses its own default of size 25 — note `JsonApiQueryParams` defaults to 10 instead, so a query built from a parsed request and one built by hand paginate differently. `withoutPagination()` is the only way to get every row.
 
-**Includes** resolve by cardinality: a to-one is `LEFT JOIN`ed into the main query and contributes every field its resource exposes (aliased `rel_field` onto the parent's attributes); a to-many — `OneToMany` and `ManyToMany` alike — is resolved afterwards by one batched `WHERE fk IN (…)`, so it never multiplies rows or distorts `LIMIT`. Nesting is one level deep onto a to-one (`comments.author`); an unknown segment, a to-many second segment, or a third segment throws `InvalidArgumentException`.
+**Includes** are fetched after the main query, one batched `WHERE … IN (…)` per path segment, so they never multiply rows or distort `LIMIT`. Every related record is a resource object under `included`, once per `type` and `id`. Paths continue through to-one relationships, one level at most below a to-many; anything else throws `InclusionUnrecognized` (400) before a query runs.
 
-`withTotalCount()` counts with `COUNT(DISTINCT id)`, so a join in the built query cannot inflate the total.
+`withTotalCount()` counts with `COUNT(DISTINCT id)`, so a join you added yourself cannot inflate the total.
 
 ### Aggregates
 

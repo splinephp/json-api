@@ -62,7 +62,7 @@ class JsonApiQueryBuilderTest extends TestCase
             ->operation('index')
             ->buildUri();
 
-        $expected = '/account?fields[account]=id,name&include=organizations&filter[name][like]=%25Test%25&group=t0.name&having=COUNT(*)%20>%201&sort=name,-created_at&page[number]=2&page[size]=10';
+        $expected = '/account?fields[account]=id,name&include=organizations&filter[name][like]=%25Test%25&groupBy=name&sort=name,-created_at&page[number]=2&page[size]=10';
         $this->assertEquals($expected, $uri);
     }
 }

@@ -6,7 +6,6 @@ namespace Spline\JsonApi\Query;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\Mapping\ClassMetadata;
-use Spline\JsonApi\Exception\InclusionUnrecognized;
 
 /**
  * Fetches to-many related rows for a set of parent ids with one batched
@@ -15,8 +14,7 @@ use Spline\JsonApi\Exception\InclusionUnrecognized;
  * Every OneToMany and ManyToMany the resource exposes is queried for its ids,
  * so relationship linkage appears whether or not it was included; only the
  * relationships named in `?include=` have their full fields read. A second
- * path segment (`comments.author`) joins a to-one of the included resource
- * onto the same query.
+ * path segment (`comments.author`) is followed by {@see ToOneIncludeLoader}.
  *
  * @internal Part of {@see \Spline\JsonApi\JsonApiQueryBuilder}'s implementation.
  *
@@ -30,22 +28,21 @@ final class ToManyIncludeLoader
         private readonly Connection $conn,
         private readonly SchemaRegistry $schemas,
         private readonly ResourceSchema $root,
+        private readonly IncludedColumns $columns,
         private readonly RowTransformer $transformer,
     ) {
     }
 
     /**
      * @param array<array-key, int|string|null> $parentIds
-     * @param list<string>                      $includes
+     * @param array<string, array<string, mixed>> $tree      See {@see IncludeTree::parse()}
      * @param array<string, list<string>>       $sparseFields
      */
-    public function load(array $parentIds, array $includes, array $sparseFields): ToManyIncludes
+    public function load(array $parentIds, array $tree, array $sparseFields): ToManyIncludes
     {
         if (empty($parentIds)) {
             return ToManyIncludes::none();
         }
-
-        [$requested, $nested] = $this->parseIncludes($includes);
 
         $rootMeta = $this->root->metadata();
         $linkage = [];
@@ -58,7 +55,7 @@ final class ToManyIncludeLoader
 
             $mapping = $rootMeta->getAssociationMapping($segment);
 
-            // TO_ONE is resolved by a join in the main query.
+            // A to-one's linkage is on the row; ToOneIncludeLoader fetches it.
             if ($mapping['type'] & ClassMetadata::TO_ONE) {
                 continue;
             }
@@ -85,17 +82,13 @@ final class ToManyIncludeLoader
             }
 
             // Always need id; only fetch full fields when this rel is in ?include
-            $isIncluded = isset($requested[$segment]);
+            $isIncluded = isset($tree[$segment]);
 
             $selectParts = $isIncluded
-                ? $this->includedColumns($target, $sparseFields)
+                ? $this->columns->of($target, $sparseFields, array_keys($tree[$segment]))
                 : [$this->conn->quoteIdentifier('id')];
 
-            [$nestedJoins, $nestedSelects] = $isIncluded
-                ? $this->nestedToOne($segment, $target, $nested[$segment] ?? [], $sparseFields)
-                : [[], []];
-
-            $sql = $this->sql($target->tableName(), $fkColumn, $manyToMany, $selectParts, $nestedJoins, $nestedSelects, count($parentIds));
+            $sql = $this->sql($target->tableName(), $fkColumn, $manyToMany, $selectParts, count($parentIds));
 
             $bindings = [];
             foreach (array_values($parentIds) as $i => $pid) {
@@ -118,175 +111,27 @@ final class ToManyIncludeLoader
     }
 
     /**
-     * Split include paths into the relationships requested on the root and
-     * the to-one names nested under each of them.
-     *
-     * @param list<string> $includes
-     *
-     * @return array{array<string, true>, array<string, list<string>>}
-     */
-    private function parseIncludes(array $includes): array
-    {
-        $requested = [];
-        $nested = [];
-
-        foreach ($includes as $path) {
-            $segments = explode('.', $path);
-            $requested[$segments[0]] = true;
-
-            // A second segment names a to-one on the included resource — the
-            // `comments.author` shape from the docs.
-            if (isset($segments[1])) {
-                // Only one level of nesting is resolved. Truncating a deeper
-                // path silently would return a result that looks complete but
-                // is missing what was asked for.
-                if (isset($segments[2])) {
-                    throw new InclusionUnrecognized(
-                        $path,
-                        "Include path $path nests too deeply; only one level "
-                        . 'of nesting (rel.toOneRel) is supported.'
-                    );
-                }
-
-                $nested[$segments[0]][] = $segments[1];
-            }
-        }
-
-        return [$requested, $nested];
-    }
-
-    /**
-     * The columns to read off an included row: id, its selectable fields, and
-     * the foreign keys of its own to-one relationships for linkage.
-     *
-     * @param array<string, list<string>> $sparseFields
-     *
-     * @return list<string> Quoted column expressions, unqualified.
-     */
-    private function includedColumns(ResourceSchema $target, array $sparseFields): array
-    {
-        $targetMeta = $target->metadata();
-        $parts = [$this->conn->quoteIdentifier('id')];
-
-        foreach ($target->selectableFields($sparseFields) as $field) {
-            $column = $target->columnName($field);
-            if ($column !== 'id') {
-                $parts[] = $this->conn->quoteIdentifier($column);
-            }
-        }
-
-        foreach ($target->allowedRelationships() as $rel) {
-            if (!$targetMeta->hasAssociation($rel)) {
-                continue;
-            }
-            $relMapping = $targetMeta->getAssociationMapping($rel);
-            if (($relMapping['type'] & ClassMetadata::TO_ONE) && isset($relMapping['joinColumns'])) {
-                $relFk = $relMapping['joinColumns'][0]['name'] ?? $rel . '_id';
-                $parts[] = $this->conn->quoteIdentifier($relFk) . ' AS _rel_' . $rel . '_id';
-            }
-        }
-
-        return $parts;
-    }
-
-    /**
-     * Nested `rel.subRel` — join the to-one named by the second segment and
-     * select its columns onto the included row, so a caller can read a
-     * related record's fields rather than only its foreign key.
-     *
-     * @param list<string>                $subSegments
-     * @param array<string, list<string>> $sparseFields
-     *
-     * @return array{list<string>, list<string>} Join fragments (with a `%s` for the target table) and select expressions.
-     */
-    private function nestedToOne(string $segment, ResourceSchema $target, array $subSegments, array $sparseFields): array
-    {
-        $targetMeta = $target->metadata();
-        $joins = [];
-        $selects = [];
-        $n = 0;
-
-        foreach ($subSegments as $subSegment) {
-            if (!$targetMeta->hasAssociation($subSegment)) {
-                throw new InclusionUnrecognized(
-                    "$segment.$subSegment",
-                    "Unknown include: $subSegment in path $segment.$subSegment"
-                );
-            }
-
-            $subMapping = $targetMeta->getAssociationMapping($subSegment);
-
-            // Only to-one nests here. A to-many under a to-many would need
-            // its own batched query per parent set; rejecting it is better
-            // than silently returning nothing.
-            if (!($subMapping['type'] & ClassMetadata::TO_ONE) || !isset($subMapping['joinColumns'])) {
-                throw new InclusionUnrecognized(
-                    "$segment.$subSegment",
-                    "Nested include $segment.$subSegment is not a to-one relationship; "
-                    . 'only to-one nesting is supported.'
-                );
-            }
-
-            $sub = $this->schemas->of($subMapping['targetEntity']);
-            $subAlias = 'n' . $n++;
-            $subFk = $subMapping['joinColumns'][0]['name'] ?? $subSegment . '_id';
-            $subReferenced = $subMapping['joinColumns'][0]['referencedColumnName'] ?? 'id';
-
-            $joins[] = sprintf(
-                'LEFT JOIN %s %s ON %%s.%s = %s.%s',
-                $this->conn->quoteIdentifier($sub->tableName()),
-                $subAlias,
-                $this->conn->quoteIdentifier($subFk),
-                $subAlias,
-                $this->conn->quoteIdentifier($subReferenced)
-            );
-
-            foreach ($sub->selectableFields($sparseFields) as $subField) {
-                $selects[] = sprintf(
-                    '%s.%s AS %s_%s',
-                    $subAlias,
-                    $this->conn->quoteIdentifier($sub->columnName($subField)),
-                    $subSegment,
-                    $subField
-                );
-            }
-        }
-
-        return [$joins, $selects];
-    }
-
-    /**
      * @param array{joinTable: string, parentColumn: string, targetColumn: string}|null $manyToMany
      * @param list<string> $selectParts
-     * @param list<string> $nestedJoins
-     * @param list<string> $nestedSelects
      */
     private function sql(
         string $targetTable,
         string $fkColumn,
         ?array $manyToMany,
         array $selectParts,
-        array $nestedJoins,
-        array $nestedSelects,
         int $parentCount,
     ): string {
         $quotedFk = $this->conn->quoteIdentifier($fkColumn);
         $quotedTarget = $this->conn->quoteIdentifier($targetTable);
 
-        // Qualify the target's own columns in every case: a nested join or
-        // the ManyToMany join table can otherwise make `id` ambiguous.
+        // Qualify the target's own columns in every case: the ManyToMany join
+        // table can otherwise make `id` ambiguous.
         // Each part is either `"col"` or `"col" AS alias`, and the table
         // prefix is correct for both since the alias trails the column.
         $qualified = array_map(
             static fn (string $part): string => $quotedTarget . '.' . $part,
             $selectParts
         );
-        $qualified = array_merge($qualified, $nestedSelects);
-
-        $joinSql = '';
-        foreach ($nestedJoins as $nestedJoin) {
-            $joinSql .= ' ' . sprintf($nestedJoin, $quotedTarget);
-        }
 
         $placeholders = [];
         for ($i = 0; $i < $parentCount; $i++) {
@@ -296,12 +141,11 @@ final class ToManyIncludeLoader
         if ($manyToMany === null) {
             // OneToMany: the foreign key lives on the target row itself.
             return sprintf(
-                'SELECT %s, %s.%s AS __parent_id FROM %s%s WHERE %s.%s IN (%s)',
+                'SELECT %s, %s.%s AS __parent_id FROM %s WHERE %s.%s IN (%s)',
                 implode(', ', $qualified),
                 $quotedTarget,
                 $quotedFk,
                 $quotedTarget,
-                $joinSql,
                 $quotedTarget,
                 $quotedFk,
                 implode(', ', $placeholders)
@@ -314,7 +158,7 @@ final class ToManyIncludeLoader
         $quotedTargetColumn = $this->conn->quoteIdentifier($manyToMany['targetColumn']);
 
         return sprintf(
-            'SELECT %s, %s.%s AS __parent_id FROM %s INNER JOIN %s ON %s.%s = %s.id%s WHERE %s.%s IN (%s)',
+            'SELECT %s, %s.%s AS __parent_id FROM %s INNER JOIN %s ON %s.%s = %s.id WHERE %s.%s IN (%s)',
             implode(', ', $qualified),
             $joinTable,
             $quotedFk,
@@ -323,7 +167,6 @@ final class ToManyIncludeLoader
             $joinTable,
             $quotedTargetColumn,
             $quotedTarget,
-            $joinSql,
             $joinTable,
             $quotedFk,
             implode(', ', $placeholders)

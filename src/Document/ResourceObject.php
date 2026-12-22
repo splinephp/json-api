@@ -68,6 +68,10 @@ class ResourceObject implements \JsonSerializable
      */
     public function setAttributes(array $attributes): self
     {
+        foreach (array_keys($attributes) as $name) {
+            self::assertNotReserved((string) $name, 'an attribute');
+        }
+
         $this->attributes = $attributes;
         return $this;
     }
@@ -81,9 +85,7 @@ class ResourceObject implements \JsonSerializable
      */
     public function setAttribute(string $name, $value): self
     {
-        if (in_array($name, ['id', 'type', 'lid'], true)) {
-            throw new \InvalidArgumentException("Cannot use reserved keyword '{$name}' as an attribute name");
-        }
+        self::assertNotReserved($name, 'an attribute');
 
         $this->attributes[$name] = $value;
         return $this;
@@ -97,6 +99,10 @@ class ResourceObject implements \JsonSerializable
      */
     public function setRelationships(array $relationships): self
     {
+        foreach (array_keys($relationships) as $name) {
+            self::assertNotReserved((string) $name, 'a relationship');
+        }
+
         $this->relationships = $relationships;
         return $this;
     }
@@ -111,9 +117,7 @@ class ResourceObject implements \JsonSerializable
      */
     public function setToOneRelationship(string $name, ?ResourceIdentifierObject $related, array $links = []): self
     {
-        if (in_array($name, ['id', 'type', 'lid'], true)) {
-            throw new \InvalidArgumentException("Cannot use reserved keyword '{$name}' as a relationship name");
-        }
+        self::assertNotReserved($name, 'a relationship');
 
         $this->relationships[$name] = [
             'data' => $related
@@ -129,20 +133,23 @@ class ResourceObject implements \JsonSerializable
     /**
      * Add a to-many relationship
      *
+     * Pass null when the linkage was not loaded: an empty list would tell the
+     * client that nothing is related. The links then have to be given.
+     *
      * @param string $name
-     * @param array<ResourceIdentifierObject> $related
+     * @param array<ResourceIdentifierObject>|null $related
      * @param array<string, string> $links
      * @return self
      */
-    public function setToManyRelationship(string $name, array $related, array $links = []): self
+    public function setToManyRelationship(string $name, ?array $related, array $links = []): self
     {
-        if (in_array($name, ['id', 'type', 'lid'], true)) {
-            throw new \InvalidArgumentException("Cannot use reserved keyword '{$name}' as a relationship name");
+        self::assertNotReserved($name, 'a relationship');
+
+        if ($related === null && $links === []) {
+            throw new \InvalidArgumentException("Relationship '{$name}' needs linkage or links");
         }
 
-        $this->relationships[$name] = [
-            'data' => $related
-        ];
+        $this->relationships[$name] = $related === null ? [] : ['data' => $related];
 
         if (!empty($links)) {
             $this->relationships[$name]['links'] = $links;
@@ -173,6 +180,17 @@ class ResourceObject implements \JsonSerializable
     {
         $this->meta = $meta;
         return $this;
+    }
+
+    /**
+     * `id`, `type` and `lid` are members of the resource object itself, and
+     * its fields share their namespace.
+     */
+    private static function assertNotReserved(string $name, string $kind): void
+    {
+        if (in_array($name, ['id', 'type', 'lid'], true)) {
+            throw new \InvalidArgumentException("Cannot use reserved keyword '{$name}' as {$kind} name");
+        }
     }
 
     /**

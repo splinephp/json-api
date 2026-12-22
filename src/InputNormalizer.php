@@ -7,6 +7,8 @@ namespace Spline\JsonApi;
 use InvalidArgumentException;
 use Negotiation\Accept;
 use Negotiation\Negotiator;
+use Spline\JsonApi\Exception\ClientGeneratedIdUnsupported;
+use Spline\JsonApi\Exception\ResourceIdConflict;
 
 /**
  * Normalizes request input from various formats (JSON:API, plain JSON)
@@ -46,10 +48,12 @@ class InputNormalizer
      * @param string $contentType The request Content-Type header
      * @param string $expectedResourceType The expected JSON:API resource type (for JSON:API format)
      * @param LidRegistry|null $lids Local identifiers already assigned in this request, for `lid` linkage
+     * @param string|null $expectedId The id of the resource being updated; a JSON:API body must repeat it
+     * @param bool $allowClientId Whether a JSON:API body may bring its own id. Pass false when creating with ids of your own
      * @return array<string, mixed> Normalized data array with attributes and relationships
      * @throws InvalidArgumentException If the payload is invalid
      */
-    public function normalize(array $payload, string $contentType, string $expectedResourceType, ?LidRegistry $lids = null): array
+    public function normalize(array $payload, string $contentType, string $expectedResourceType, ?LidRegistry $lids = null, ?string $expectedId = null, bool $allowClientId = true): array
     {
         $mediaType = $this->negotiator->getBest($contentType, self::SUPPORTED_FORMATS);
 
@@ -59,7 +63,7 @@ class InputNormalizer
         }
 
         return match ($mediaType->getType()) {
-            'application/vnd.api+json' => $this->normalizeJsonApi($payload, $expectedResourceType, $lids),
+            'application/vnd.api+json' => $this->normalizeJsonApi($payload, $expectedResourceType, $lids, $expectedId, $allowClientId),
             'application/json' => $this->normalizeJson($payload),
             default => $this->normalizeJson($payload),
         };
@@ -94,11 +98,21 @@ class InputNormalizer
      *
      * @return array<string, mixed>
      */
-    private function normalizeJsonApi(array $payload, string $expectedResourceType, ?LidRegistry $lids): array
+    private function normalizeJsonApi(array $payload, string $expectedResourceType, ?LidRegistry $lids, ?string $expectedId, bool $allowClientId): array
     {
         // The body's `type` must name the resource the endpoint serves: a
         // POST /articles carrying `type: "users"` is a conflict, not a request.
-        return $this->jsonApiDeserializer->deserialize($payload, $expectedResourceType, requireType: true, lids: $lids);
+        $resource = $this->jsonApiDeserializer->deserialize($payload, $expectedResourceType, requireType: true, lids: $lids);
+
+        if ($expectedId !== null && $resource['id'] !== $expectedId) {
+            throw new ResourceIdConflict($expectedId, $resource['id']);
+        }
+
+        if ($expectedId === null && !$allowClientId && $resource['id'] !== null) {
+            throw new ClientGeneratedIdUnsupported($resource['id']);
+        }
+
+        return $resource;
     }
 
     /**

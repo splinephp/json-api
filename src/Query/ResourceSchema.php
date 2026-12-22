@@ -130,17 +130,38 @@ final class ResourceSchema
         $allowed = $this->allowedFields();
         $resourceKey = $this->configuredResourceKey();
 
+        // A client that restricted the fields gets no others, so a fieldset
+        // of nothing but relationships or unknown names selects none.
         if ($resourceKey !== null && isset($sparseFields[$resourceKey])) {
-            $requested = array_intersect($allowed, (array) $sparseFields[$resourceKey]);
-
-            // An empty intersection means the caller asked only for fields this
-            // resource does not expose; the allow-list wins over the request.
-            if ($requested !== []) {
-                return array_values($requested);
-            }
+            return array_values(array_intersect($allowed, (array) $sparseFields[$resourceKey]));
         }
 
         return $allowed;
+    }
+
+    /**
+     * Whether an include path may follow this relationship.
+     *
+     * Asked of every resource along the path, so a nested segment cannot
+     * reach a relationship its own resource does not expose.
+     */
+    public function exposesRelationship(string $relationship): bool
+    {
+        return $this->meta->hasAssociation($relationship)
+            && ($this->entry('relationships') === null
+                || in_array($relationship, $this->allowedRelationships(), true));
+    }
+
+    /**
+     * Fields in the specification's sense: attributes and relationships.
+     *
+     * @param array<array-key, mixed> $fields
+     *
+     * @throws FieldUnrecognized
+     */
+    public function assertFieldset(array $fields): void
+    {
+        $this->assertFields(array_diff($fields, $this->allowedRelationships()));
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types = 1);
 namespace Spline\JsonApi;
 
 use InvalidArgumentException;
+use Spline\JsonApi\Exception\InclusionUnrecognized;
 use Spline\JsonApi\Exception\QueryParamMalformed;
 use Psr\Http\Message\ServerRequestInterface;
 
@@ -22,8 +23,15 @@ class JsonApiUrlParser
 
     /**
      * The parameters this library adds beyond the specification.
+     *
+     * `having` is deliberately not one of them. A HAVING condition is SQL
+     * text, so taking it from a URL would let a client write part of the
+     * query: a subselect there reads any table, past every scope.
+     *
+     * The capital in `groupBy` is required: the specification keeps names of
+     * only `a-z` for itself.
      */
-    public const CUSTOM_QUERY_PARAMS = ['group', 'having'];
+    public const CUSTOM_QUERY_PARAMS = ['groupBy'];
 
     /** @var list<string> */
     private readonly array $knownQueryParams;
@@ -31,18 +39,20 @@ class JsonApiUrlParser
     /**
      * @param array<string, mixed> $config
      * @param bool                 $rejectUnknownQueryParams Throw a 400 for a query parameter the
-     *                                                       server does not process. JSON:API 1.1
-     *                                                       requires this of servers; it is opt-in
-     *                                                       because analytics and cache-busting
-     *                                                       parameters are commonly tolerated.
+     *                                                       server does not process, as JSON:API
+     *                                                       requires. Turn it off to tolerate
+     *                                                       analytics or cache-busting parameters.
      * @param list<string>         $customQueryParams        Parameters to accept besides the
      *                                                       specification's, when rejecting unknown
      *                                                       ones. Defaults to this library's own.
+     * @param int                  $maxPageSize              The largest `page[size]` a client gets; a
+     *                                                       larger one is reduced to it.
      */
     public function __construct(
         private readonly array $config,
-        private readonly bool $rejectUnknownQueryParams = false,
+        private readonly bool $rejectUnknownQueryParams = true,
         array $customQueryParams = self::CUSTOM_QUERY_PARAMS,
+        private readonly int $maxPageSize = 100,
     ) {
         $this->knownQueryParams = [...self::SPEC_QUERY_PARAMS, ...$customQueryParams];
     }
@@ -60,7 +70,7 @@ class JsonApiUrlParser
         }
         $resourceKey = $this->config[$entityClass]['resource_key'];
         $allowedFields = $this->config[$entityClass]['fields'] ?? [];
-        $allowedRelationships = $this->config[$entityClass]['relationships'] ?? [];
+        $allowedRelationships = $this->relationshipNames($this->config[$entityClass]);
 
         // Parse fields — one sparse fieldset per resource type, each narrowed
         // by that type's own allow-list. Types no resource is configured for
@@ -71,18 +81,17 @@ class JsonApiUrlParser
                 throw new QueryParamMalformed('fields', 'fields must be keyed by resource type, as fields[type]=a,b');
             }
             foreach ($queryParams['fields'] as $type => $list) {
-                $typeFields = $this->configFor((string) $type)['fields'] ?? null;
-                if ($typeFields === null) {
+                $typeConfig = $this->configFor((string) $type);
+                if ($typeConfig === null) {
                     continue;
                 }
-                $requested = $this->scalarList("fields[$type]", $list);
-                $requested = array_values(array_filter(
-                    $requested,
-                    fn ($field) => in_array($field, $typeFields, true)
+                // Fields are attributes and relationships. The list is kept
+                // when empty: `fields[posts]=` asks for no fields at all.
+                $typeFields = [...($typeConfig['fields'] ?? []), ...$this->relationshipNames($typeConfig)];
+                $sparseFields[(string) $type] = array_values(array_intersect(
+                    $this->scalarList("fields[$type]", $list),
+                    $typeFields,
                 ));
-                if ($requested !== []) {
-                    $sparseFields[(string) $type] = $requested;
-                }
             }
         }
         $fields = $sparseFields[$resourceKey] ?? [];
@@ -96,11 +105,17 @@ class JsonApiUrlParser
         // Parse include
         $include = [];
         if (isset($queryParams['include'])) {
-            $requestedIncludes = $this->scalarList('include', $queryParams['include']);
-            $include = array_values(array_filter(
-                $requestedIncludes,
-                fn ($rel) => in_array($rel, $allowedRelationships, true)
-            ));
+            foreach ($this->scalarList('include', $queryParams['include']) as $path) {
+                if ($path === '') {
+                    continue;
+                }
+                // The query builder checks the rest of a dotted path, against
+                // the resources it passes through.
+                if (!in_array(explode('.', $path)[0], $allowedRelationships, true)) {
+                    throw new InclusionUnrecognized($path, "Unknown include: $path");
+                }
+                $include[] = $path;
+            }
         }
 
         // Parse sort
@@ -115,10 +130,11 @@ class JsonApiUrlParser
                 $fieldName = ltrim($field, '-');
                 // Convert snake_case to camelCase for validation
                 $camelFieldName = $this->snakeToCamel($fieldName);
-                if (in_array($camelFieldName, $allowedFields, true)) {
-                    // Store the camelCase version with prefix if needed
-                    $sort[] = $hasDescPrefix ? '-' . $camelFieldName : $camelFieldName;
+                if (!in_array($camelFieldName, $allowedFields, true)) {
+                    throw new QueryParamMalformed('sort', "Sorting by '$fieldName' is not supported.");
                 }
+                // Store the camelCase version with prefix if needed
+                $sort[] = $hasDescPrefix ? '-' . $camelFieldName : $camelFieldName;
             }
         }
 
@@ -128,28 +144,17 @@ class JsonApiUrlParser
             $page['number'] = max(1, (int)$queryParams['page']['number']);
         }
         if (isset($queryParams['page']['size']) && is_numeric($queryParams['page']['size'])) {
-            $page['size'] = max(1, (int)$queryParams['page']['size']);
+            $page['size'] = min($this->maxPageSize, max(1, (int)$queryParams['page']['size']));
         }
 
-        // Parse group (custom)
+        // Parse groupBy (custom)
         $group = [];
-        if (isset($queryParams['group'])) {
-            $groupFields = is_array($queryParams['group']) ? $queryParams['group'] : explode(',', $queryParams['group']);
-            $group = array_values(array_filter(
-                array_map('trim', $groupFields),
-                fn ($field) => in_array($field, $allowedFields, true)
-            ));
-        }
-
-        // Parse having (custom)
-        $having = ['query' => '', 'bindings' => []];
-        if (isset($queryParams['having'])) {
-            $having['query'] = $queryParams['having']['query'] ?? '';
-            $having['bindings'] = $queryParams['having']['bindings'] ?? [];
-            // Basic validation to prevent SQL injection
-            if (!preg_match('/^[a-zA-Z0-9\s,()=<>]*$/', $having['query'])) {
-                $having['query'] = '';
-                $having['bindings'] = [];
+        if (isset($queryParams['groupBy'])) {
+            foreach ($this->scalarList('groupBy', $queryParams['groupBy']) as $field) {
+                if (!in_array($field, $allowedFields, true)) {
+                    throw new QueryParamMalformed('groupBy', "Grouping by '$field' is not supported.");
+                }
+                $group[] = $field;
             }
         }
 
@@ -163,7 +168,6 @@ class JsonApiUrlParser
             sort: $sort,
             page: $page,
             group: $group,
-            having: $having,
             id: $id,
             sparseFields: $sparseFields,
         );
@@ -213,6 +217,21 @@ class JsonApiUrlParser
         }
 
         return array_map('trim', explode(',', $value));
+    }
+
+    /**
+     * The relationships a resource exposes, from either accepted shape:
+     * `['author']` or `['author' => [...]]`.
+     *
+     * @param array<string, mixed> $config
+     *
+     * @return list<string>
+     */
+    private function relationshipNames(array $config): array
+    {
+        $relationships = $config['relationships'] ?? [];
+
+        return array_map(strval(...), array_is_list($relationships) ? $relationships : array_keys($relationships));
     }
 
     /**

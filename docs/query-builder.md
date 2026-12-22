@@ -26,7 +26,7 @@ The fifth argument is optional; without it, no filters are applied.
 
 ### From a parsed request (the common case)
 
-`JsonApiUrlParser` reads the request into a `JsonApiQueryParams`, and `applyParams()` loads all of it — filter, sort, include, page, group, having, sparse fields, id — in one call. You then set the operation and execute:
+`JsonApiUrlParser` reads the request into a `JsonApiQueryParams`, and `applyParams()` loads all of it — filter, sort, include, page, groupBy, sparse fields, id — in one call. You then set the operation and execute:
 
 ```php
 $params = (new JsonApiUrlParser($config))->parse($request, Article::class);
@@ -171,22 +171,25 @@ Each include must be in the resource's `relationships` list.
 
 How an include is resolved depends on its cardinality, and the difference matters:
 
-- **To-one** (`author`) is a `LEFT JOIN` on the main query. Every field the target resource exposes is selected, aliased `author_name`, `author_email`, … onto the parent's attributes. A sparse fieldset for that resource type narrows the list.
+- **To-one** (`author`) is resolved *after* the main query, by one batched `WHERE id IN (…)` over the foreign keys of the rows it returned.
 - **To-many** (`comments`, `tags`) — both `OneToMany` and `ManyToMany` — is resolved *after* the main query by one batched `WHERE fk IN (…)` per relationship, `ManyToMany` reaching its target through the join table. To-many is never joined into the paginated query: that would multiply rows and make `LIMIT` slice joined rows rather than records.
+
+Either way the related records come back under `included`, as resources of their own with every field their resource exposes, or those a sparse fieldset names. A record that several rows share appears once.
 
 Relationship linkage (`type` + `id` pairs) is returned for every configured to-many whether or not it was included; `?include=` additionally fetches the target's attributes.
 
 ### Nesting
 
-Nesting is supported to **exactly one extra level, and only onto a to-one**:
+Paths may continue through to-one relationships. Below a to-many, that is **one level at most**:
 
 ```php
 ->include(['comments.author'])   // ok — author is to-one on Comment
+->include(['author.company'])    // ok — to-one all the way
 ->include(['comments.replies'])  // rejected — replies is to-many
 ->include(['comments.author.x']) // rejected — too deep
 ```
 
-A nested to-one is joined onto the included rows, so `comments.author` gives each included comment `author_name`, `author_email`, … in its attributes. An unknown second segment, a to-many second segment, and a path deeper than two levels all throw `InvalidArgumentException` rather than being silently dropped.
+`comments.author` includes both the comments and their authors. Every segment must be in the `relationships` of the resource it starts from. A path that cannot be followed throws `InclusionUnrecognized` (400) before anything is queried, rather than being silently dropped.
 
 ## Pagination
 
@@ -217,7 +220,7 @@ Use it deliberately: the result is then bounded only by the data.
 ])
 ```
 
-Fieldsets are keyed by resource type and narrow the `SELECT` to the requested columns (intersected with each resource's `fields` allow-list).
+Fieldsets are keyed by resource type and narrow the `SELECT` to the requested columns (intersected with each resource's `fields` list). As in the specification, *fields* means attributes and relationships: a type with a fieldset returns only the relationships it names. The `id` is always there. An include still works when the fieldset leaves its relationship out.
 
 ## Inspecting the generated SQL
 
@@ -241,7 +244,15 @@ Or use `debug()` to get the query and its bindings back from `get()` instead of 
 $builder->group('status')->avg('score');
 ```
 
+`having()` takes SQL text, so write the condition yourself and pass values as bindings. It is never read from the URL: a client that could send one could read any table.
+
+```php
+$builder->group('status')->having('COUNT(*) > :min', ['min' => 5])->avg('score');
+```
+
 Combining them with `index` or `show` raises `QueryParamMalformed` (400). A grouped query returns one row per group, and that row has no `id` — which JSON:API requires on every resource object — so a grouped resource document cannot be valid. The SQL was invalid too: `SELECT <every field> … GROUP BY <one field>` is rejected by PostgreSQL and by MySQL under its default `ONLY_FULL_GROUP_BY`; only SQLite accepted it, which is why the combination appeared to work.
+
+From the URL, grouping is `?groupBy=status`; the specification does not allow a name of only lowercase letters.
 
 ## Row-level scoping
 

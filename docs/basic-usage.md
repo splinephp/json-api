@@ -21,6 +21,7 @@ The [`JsonApiController`](https://github.com/splinephp/json-api) test fixture wi
 use App\Entity\Article;
 use Spline\JsonApi\Document\JsonApiDocument;
 use Spline\JsonApi\Document\ResourceObject;
+use Spline\JsonApi\Exception\JsonApiExceptionInterface;
 use Spline\JsonApi\Filter\FilterRegistry;
 use Spline\JsonApi\Filter\JsonApiFilterHandler;
 use Spline\JsonApi\JsonApiConfigurator;
@@ -81,8 +82,9 @@ try {
     ));
 
     // Included resources sit beside `data`, each carrying its own `type`.
+    // A request with `include` gets the member even when it is empty.
     // setIncluded() requires setData() to have run first.
-    if (!empty($result['included'])) {
+    if ($params->include !== []) {
         $document->setIncluded(array_map(
             fn (array $row) => $toResource($row['type'], $row),
             $result['included'],
@@ -93,11 +95,11 @@ try {
 
     header('Content-Type: application/vnd.api+json');
     echo json_encode($document->toArray());
-} catch (\InvalidArgumentException $e) {
-    http_response_code(400);
-    echo json_encode([
-        'errors' => [['status' => '400', 'title' => 'Bad Request', 'detail' => $e->getMessage()]],
-    ]);
+} catch (JsonApiExceptionInterface $e) {
+    // Every failure knows its own status, code and source.
+    http_response_code($e->getStatus());
+    header('Content-Type: application/vnd.api+json');
+    echo json_encode((new JsonApiDocument())->setErrors([$e->toErrorObject()])->toArray());
 }
 ```
 
@@ -146,7 +148,8 @@ use Spline\JsonApi\InputNormalizer;
 
 $payload    = json_decode((string) $request->getBody(), true);
 $normalizer = new InputNormalizer();
-$normalized = $normalizer->normalize($payload, $request->getHeaderLine('Content-Type'), 'articles');
+// allowClientId: false answers a client-generated id with the 403 JSON:API asks for.
+$normalized = $normalizer->normalize($payload, $request->getHeaderLine('Content-Type'), 'articles', allowClientId: false);
 $data       = $normalizer->mergeData($normalized);   // flat [field => value]
 
 $article = new Article();
@@ -155,7 +158,7 @@ $article = new Article();
 
 ### Update — `PATCH /articles/123`
 
-Load the entity, normalize the body the same way, apply the changed fields, then `flush()`.
+Load the entity, normalize the body with `expectedId: '123'` — a JSON:API body must repeat the id, and another one is a 409 — apply the changed fields, then `flush()`.
 
 ### Delete — `DELETE /articles/123`
 
@@ -165,7 +168,7 @@ Load the entity and `remove()` it (or call your own `softDelete()`), then return
 
 ## Working with query parameters
 
-`JsonApiUrlParser::parse()` reads these parameters from the request and validates them against the resource's `fields` / `relationships` allow-lists.
+`JsonApiUrlParser::parse()` reads these parameters from the request and validates them against the resource's `fields` / `relationships` allow-lists. A sort field or include outside them, or a parameter it does not know, is a 400.
 
 ### Filtering
 
@@ -202,7 +205,7 @@ Each sort field must appear in the resource's `fields` list (snake_case in the U
 ['page' => ['number' => '2', 'size' => '20']]
 ```
 
-Only `page[number]` and `page[size]` are recognised. There is no offset/limit form.
+Only `page[number]` and `page[size]` are recognised, and a size above 100 is reduced to 100 (`maxPageSize` on `JsonApiUrlParser`). There is no offset/limit form.
 
 Pagination always applies, and the two entry points have **different defaults**: a request parsed into `JsonApiQueryParams` defaults to page 1 size 10, while a builder driven by hand and never given `page()` uses its own default of size 25. Either way a `LIMIT` is emitted, so a caller that never mentioned pagination still gets one page. To return every row, say so explicitly with [`withoutPagination()`](query-builder.md#pagination).
 
@@ -216,7 +219,7 @@ Pagination always applies, and the two entry points have **different defaults**:
 ['include' => 'author', 'fields' => ['articles' => 'title', 'authors' => 'name']]
 ```
 
-Requested fields are intersected with the `fields` allow-list — for the primary resource and for any included one, so `fields[authors]=name` narrows what is selected from a joined author too. A fieldset naming only unexposed fields cannot widen access; the allow-list wins.
+Fields are attributes *and* relationships: a type with a fieldset returns only what it names, and `fields[articles]=` returns neither. Names outside the resource's `fields` and `relationships` are ignored, for the primary resource and for any included one. The `id` is always returned.
 
 ### Including relationships
 
@@ -228,9 +231,9 @@ Requested fields are intersected with the `fields` allow-list — for the primar
 
 Each include must be in the resource's `relationships` allow-list.
 
-Nesting goes exactly one level deep, and the second segment must be a to-one:
-`comments.author` is joined onto each included comment, while a to-many second
-segment or a third segment throws `InvalidArgumentException`. See
+A path may continue through to-one relationships, one level at most below a
+to-many: `comments.author` includes the comments and their authors. A path that
+cannot be followed is a 400 (`InclusionUnrecognized`). See
 [Includes](query-builder.md#includes) for how each cardinality is resolved.
 
 ## Next steps

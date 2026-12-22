@@ -18,7 +18,7 @@ class JsonApiQueryParams
      * @param list<string>                $sort
      * @param array<string, mixed>        $page
      * @param list<string>                $group
-     * @param array<string, mixed>        $having
+     * @param array<string, mixed>        $having       Set by the application only; never read from a URL
      * @param array<string, list<string>> $sparseFields Every sparse fieldset the client sent,
      *                                                  keyed by resource type — the primary
      *                                                  resource's and any included one's

@@ -22,14 +22,14 @@ class JsonApiSerializer
      * @param array<string, mixed> $data Resource data
      * @param string|null $type Resource type (optional, for clarity)
      * @param array<string, mixed> $meta Additional metadata (optional)
-     * @param array<int, array<string, mixed>> $included Included related resources (optional)
+     * @param array<int, array<string, mixed>>|null $included Included resources; null when the client asked for none
      * @return array<string, mixed>
      */
     public static function serializeResource(
         array $data,
         ?string $type = null,
         array $meta = [],
-        array $included = []
+        ?array $included = null
     ): array {
         $response = ['data' => $data];
 
@@ -37,7 +37,9 @@ class JsonApiSerializer
             $response['meta'] = $meta;
         }
 
-        if (!empty($included)) {
+        // Present even when empty: that is the answer to an include that
+        // found nothing. Null means none was requested.
+        if ($included !== null) {
             $response['included'] = $included;
         }
 
@@ -53,7 +55,7 @@ class JsonApiSerializer
      * @param int $perPage Items per page
      * @param string|null $type Resource type (optional)
      * @param array<string, mixed> $meta Additional metadata (optional)
-     * @param array<int, array<string, mixed>> $included Included related resources (optional)
+     * @param array<int, array<string, mixed>>|null $included Included resources; null when the client asked for none
      * @param string|null $baseUrl Base URL for pagination links (optional)
      * @return array<string, mixed>
      */
@@ -64,7 +66,7 @@ class JsonApiSerializer
         int $perPage = 25,
         ?string $type = null,
         array $meta = [],
-        array $included = [],
+        ?array $included = null,
         ?string $baseUrl = null
     ): array {
         // Guard the arithmetic before it divides: a caller passing a size of
@@ -98,7 +100,9 @@ class JsonApiSerializer
             );
         }
 
-        if (!empty($included)) {
+        // Present even when empty: that is the answer to an include that
+        // found nothing. Null means none was requested.
+        if ($included !== null) {
             $response['included'] = $included;
         }
 

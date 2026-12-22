@@ -17,10 +17,8 @@ use PHPUnit\Framework\TestCase;
 /**
  * Columns selected from a joined to-one, and the pagination escape hatch.
  *
- * buildJoins() used to select `reset($allowedFields)` — the first configured
- * field and nothing else — so a caller needing two columns off a joined record
- * (a person's first *and* last name) could not ask for the second. It now
- * selects every allowed field, narrowed by a sparse fieldset when one is given.
+ * An included to-one is a resource of its own under `included`, with every
+ * allowed field, narrowed by a sparse fieldset when one is given.
  */
 class JsonApiQueryBuilderJoinFieldsTest extends TestCase
 {
@@ -99,11 +97,9 @@ class JsonApiQueryBuilderJoinFieldsTest extends TestCase
     {
         $result = $this->builder()->include(['organization'])->operation('index')->get();
 
-        $attributes = $result['data'][0]['attributes'];
-
         // Organization exposes id, name and email — not just the first of them.
-        self::assertSame('Acme Labs', $attributes['organization_name']);
-        self::assertSame('labs@acme.com', $attributes['organization_email']);
+        self::assertSame(['name' => 'Acme Labs', 'email' => 'labs@acme.com'], $result['included'][0]['attributes']);
+        self::assertSame(['first_name', 'last_name', 'email'], array_keys($result['data'][0]['attributes']));
     }
 
     public function testSparseFieldsetNarrowsAJoinedToOne(): void
@@ -114,15 +110,12 @@ class JsonApiQueryBuilderJoinFieldsTest extends TestCase
             ->operation('index')
             ->get();
 
-        $attributes = $result['data'][0]['attributes'];
-
-        self::assertSame('Acme Labs', $attributes['organization_name']);
-        self::assertArrayNotHasKey('organization_email', $attributes);
+        self::assertSame(['name' => 'Acme Labs'], $result['included'][0]['attributes']);
     }
 
     /**
      * A fieldset naming only fields the resource does not expose must not
-     * widen access; the configured allow-list stays in charge.
+     * widen access, and must not bring fields the client did not ask for.
      */
     public function testSparseFieldsetCannotReachUnexposedFields(): void
     {
@@ -132,10 +125,7 @@ class JsonApiQueryBuilderJoinFieldsTest extends TestCase
             ->operation('index')
             ->get();
 
-        $attributes = $result['data'][0]['attributes'];
-
-        self::assertArrayNotHasKey('organization_secretColumn', $attributes);
-        self::assertSame('Acme Labs', $attributes['organization_name']);
+        self::assertSame([], $result['included'][0]['attributes']);
     }
 
     public function testJoinedToOneStillDoesNotMultiplyRows(): void
@@ -203,11 +193,7 @@ class JsonApiQueryBuilderJoinFieldsTest extends TestCase
 
         $result = $this->builder()->applyParams($params)->operation('index')->get();
 
-        $attributes = $result['data'][0]['attributes'];
-
-        self::assertSame('John', $attributes['first_name']);
-        self::assertArrayNotHasKey('last_name', $attributes);
-        self::assertSame('Acme Labs', $attributes['organization_name']);
-        self::assertArrayNotHasKey('organization_email', $attributes);
+        self::assertSame(['first_name' => 'John'], $result['data'][0]['attributes']);
+        self::assertSame(['name' => 'Acme Labs'], $result['included'][0]['attributes']);
     }
 }

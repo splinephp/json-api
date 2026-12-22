@@ -110,7 +110,7 @@ $document->setData(array_map(
 
 // Included resources are a sibling of `data`, never nested inside it. Each
 // carries its own `type`. setIncluded() requires setData() to have run first.
-if (!empty($result['included'])) {
+if ($params->include !== []) {
     $document->setIncluded(array_map(
         fn (array $row) => $toResource($row['type'], $row),
         $result['included'],
@@ -127,7 +127,19 @@ echo json_encode($document->toArray());
 
 ## Complete Controller Example
 
-Here's a complete controller implementation based on the library's test fixtures:
+Here's a controller based on the library's test fixtures.
+The [`JsonApiController`](https://github.com/splinephp/json-api/blob/main/tests/Fixtures/Controller/JsonApiController.php)
+fixture is the full version, with updates, related resources and content negotiation.
+The library's exceptions carry their own status, code and source; catch
+`JsonApiExceptionInterface` around these methods, as the fixture does, unless your
+framework renders them (Spline does).
+
+It validates entities with Symfony Validator, which the library does not install
+for you:
+
+```bash
+composer require symfony/validator
+```
 
 ```php
 <?php
@@ -232,6 +244,14 @@ class ApiController
         $document = new JsonApiDocument();
         $document->setData($this->createResourceObject($result['data'], $resourceKey));
 
+        // A request with `include` gets the member even when it is empty.
+        if ($params->include !== []) {
+            $document->setIncluded(array_map(
+                fn (array $item) => $this->createResourceObject($item, $item['type']),
+                $result['included'],
+            ));
+        }
+
         return $this->jsonApiResponse($document);
     }
 
@@ -247,7 +267,9 @@ class ApiController
         $contentType = $request->getHeaderLine('Content-Type');
 
         // Normalize input (supports both JSON:API and plain JSON)
-        $normalized = $this->inputNormalizer->normalize($payload, $contentType, $resourceKey);
+        // and refuse an id chosen by the client with a 403. An update passes
+        // expectedId instead, so a body for another resource is a 409.
+        $normalized = $this->inputNormalizer->normalize($payload, $contentType, $resourceKey, allowClientId: false);
         $data = $this->inputNormalizer->mergeData($normalized);
 
         $entity = new $entityClass();
@@ -264,7 +286,8 @@ class ApiController
         $document = new JsonApiDocument();
         $document->setData($this->transformEntityToResourceObject($entity, $resourceKey, $entityClass));
 
-        return $this->jsonApiResponse($document, 201);
+        return $this->jsonApiResponse($document, 201)
+            ->withHeader('Location', "/api/{$resourceKey}/{$entity->getId()}");
     }
 
     private function createResourceObject(array $item, string $resourceKey): ResourceObject
@@ -574,7 +597,7 @@ Based on the test suite, here are important performance tips:
 $builder = new JsonApiQueryBuilder($config, $em, $connection, $entityClass, $filterRegistry);
 
 $result = $builder
-    ->include(['author', 'comments'])      // related data fetched via JOIN
+    ->include(['author', 'comments'])      // one extra query per relationship, not per row
     ->fields([
         'articles' => ['id', 'title', 'publishedAt'],
     ])

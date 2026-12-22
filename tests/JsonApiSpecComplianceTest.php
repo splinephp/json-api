@@ -146,6 +146,14 @@ class JsonApiSpecComplianceTest extends TestCase
         $resource->setAttribute('type', 'value');
     }
 
+    /** The plural setters bypassed the check of the singular ones. */
+    public function testReservedKeywordsAreRefusedInBulkToo(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        (new ResourceObject('articles', '1'))->setAttributes(['id' => 1, 'title' => 'x']);
+    }
+
     /**
      * Error objects MUST be returned as an array keyed by errors in the top level of a JSON:API document
      */

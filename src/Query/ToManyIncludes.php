@@ -56,26 +56,16 @@ final class ToManyIncludes
     }
 
     /**
-     * The included resource objects, one per type:id pair.
+     * The included resource objects per relationship. The same record can
+     * appear more than once, under several parents or relationships.
      *
-     * A compound document must not carry two resource objects for the same
-     * pair, and two included relationships can legitimately resolve to the
-     * same record.
-     *
-     * @return list<array<string, mixed>>
+     * @return array<string, list<array<string, mixed>>>
      */
     public function resources(): array
     {
-        $byIdentifier = [];
-
-        foreach ($this->included as $byParent) {
-            foreach ($byParent as $resources) {
-                foreach ($resources as $resource) {
-                    $byIdentifier[$resource['type'] . ':' . $resource['id']] = $resource;
-                }
-            }
-        }
-
-        return array_values($byIdentifier);
+        return array_map(
+            static fn (array $byParent): array => array_merge(...array_values($byParent)),
+            $this->included,
+        );
     }
 }

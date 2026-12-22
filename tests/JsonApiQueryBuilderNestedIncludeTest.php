@@ -20,8 +20,8 @@ use PHPUnit\Framework\TestCase;
  * These used to be a silent no-op: buildJoins() stopped at the first to-many
  * segment and fetchToManyIncludes() collapsed the path with
  * `explode('.', $path)[0]`, so the second segment was dropped without warning
- * even though the docs advertised it. A to-one second segment is now joined
- * onto the included rows, and anything deeper or non-to-one is rejected rather
+ * even though the docs advertised it. A to-one second segment is now included
+ * as a resource of its own, and anything deeper or non-to-one is rejected rather
  * than quietly ignored.
  */
 class JsonApiQueryBuilderNestedIncludeTest extends TestCase
@@ -105,9 +105,8 @@ class JsonApiQueryBuilderNestedIncludeTest extends TestCase
     }
 
     /**
-     * The whole point: an included to-many row can carry a related record's
-     * columns, not merely its foreign key. Reading a display name off a joined
-     * record previously needed a second query by the caller.
+     * The whole point: the record behind an included to-many row comes along
+     * too, not merely its foreign key.
      */
     public function testToOneNestedUnderToManyIsResolved(): void
     {
@@ -116,12 +115,17 @@ class JsonApiQueryBuilderNestedIncludeTest extends TestCase
             ->operation('index')
             ->get();
 
-        self::assertNotEmpty($result['included']);
+        self::assertSame(['contact', 'contact', 'organization'], array_column($result['included'], 'type'));
 
-        foreach ($result['included'] as $row) {
-            self::assertSame('contact', $row['type']);
-            self::assertSame('Acme Labs', $row['attributes']['organization_name']);
-            self::assertSame('labs@acme.com', $row['attributes']['organization_email']);
+        $organization = $result['included'][2];
+        self::assertSame(['name' => 'Acme Labs', 'email' => 'labs@acme.com'], $organization['attributes']);
+
+        // Full linkage: the contacts are what connects it to the account.
+        foreach ([0, 1] as $i) {
+            self::assertSame(
+                ['type' => 'organization', 'id' => $organization['id']],
+                $result['included'][$i]['relationships']['organization']['data'],
+            );
         }
     }
 
@@ -133,7 +137,7 @@ class JsonApiQueryBuilderNestedIncludeTest extends TestCase
             ->get();
 
         self::assertCount(1, $result['data'], 'One account.');
-        self::assertCount(2, $result['included'], 'Two contacts, each once.');
+        self::assertCount(3, $result['included'], 'Two contacts and the organization they share, each once.');
     }
 
     public function testNestedIncludeStillCarriesLinkage(): void
@@ -186,9 +190,6 @@ class JsonApiQueryBuilderNestedIncludeTest extends TestCase
             ->operation('index')
             ->get();
 
-        $attributes = $result['included'][0]['attributes'];
-
-        self::assertSame('Acme Labs', $attributes['organization_name']);
-        self::assertArrayNotHasKey('organization_email', $attributes);
+        self::assertSame(['name' => 'Acme Labs'], $result['included'][2]['attributes']);
     }
 }

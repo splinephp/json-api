@@ -143,8 +143,8 @@ These are **not** configuration keys — they are request parameters, constraine
 |---------|-------------------|----------------|-------------|
 | Sorting | `?sort=-publishedAt,title` | `fields` | `JsonApiQueryParams::$sort` |
 | Inclusion | `?include=author,comments` | `relationships` | `JsonApiQueryParams::$include` |
-| Sparse fieldsets | `?fields[articles]=id,title&fields[authors]=name` | `fields` of each type | `JsonApiQueryParams::$sparseFields` (the primary resource's also in `$fields`) |
-| Pagination | `?page[number]=2&page[size]=20` | page-size cap | `JsonApiQueryParams::$page` |
+| Sparse fieldsets | `?fields[articles]=id,title&fields[authors]=name` | `fields` and `relationships` of each type | `JsonApiQueryParams::$sparseFields` (the primary resource's also in `$fields`) |
+| Pagination | `?page[number]=2&page[size]=20` | `maxPageSize` of the parser, 100 | `JsonApiQueryParams::$page` |
 
 `JsonApiUrlParser::parse()` turns the request into a `JsonApiQueryParams`, which you hand to the query builder with `applyParams()`. A client may sort by any field in `fields` and include any relationship in `relationships` — there is no separate allow-list to maintain.
 
@@ -302,12 +302,11 @@ Clients can narrow further per request with sparse fieldsets (`?fields[articles]
 
 ### Include depth is capped by the library
 
-Nesting is resolved to exactly one extra level, and only onto a to-one:
-`comments.author` joins the author onto each included comment. A to-many second
-segment (`comments.replies`) and any third segment
-(`comments.author.profile`) throw `InvalidArgumentException` rather than being
-silently dropped, so a deep chain fails loudly instead of returning a document
-that looks complete.
+A path may continue through to-one relationships (`author.company`). Below a
+to-many it goes one level at most: `comments.author` works, while
+`comments.replies` (another to-many) and `comments.author.profile` are a 400
+(`InclusionUnrecognized`) rather than a document that looks complete but is
+missing what was asked for.
 
 ## Next steps
 

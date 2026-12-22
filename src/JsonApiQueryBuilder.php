@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Spline\JsonApi;
 
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Exception;
 use Doctrine\DBAL\Query\Expression\ExpressionBuilder;
 use Doctrine\DBAL\Query\QueryBuilder;
@@ -15,6 +16,8 @@ use Spline\JsonApi\Exception\QueryParamMalformed;
 use Spline\JsonApi\Filter\FilterRegistry;
 use Spline\JsonApi\Platform\SqlDialect;
 use Spline\JsonApi\Query\BuiltInFilterCompiler;
+use Spline\JsonApi\Query\IncludedColumns;
+use Spline\JsonApi\Query\IncludeTree;
 use Spline\JsonApi\Query\ResourceSchema;
 use Spline\JsonApi\Query\ResourceWriter;
 use Spline\JsonApi\Query\RowScope;
@@ -22,7 +25,7 @@ use Spline\JsonApi\Query\RowTransformer;
 use Spline\JsonApi\Query\SchemaRegistry;
 use Spline\JsonApi\Query\SqlGuard;
 use Spline\JsonApi\Query\ToManyIncludeLoader;
-use Spline\JsonApi\Query\ToOneJoinBuilder;
+use Spline\JsonApi\Query\ToOneIncludeLoader;
 
 /**
  * The fluent entry point for reading and writing one resource type.
@@ -46,7 +49,8 @@ final class JsonApiQueryBuilder
     private readonly ResourceSchema $schema;
     /** @var ClassMetadata<object> */
     private readonly ClassMetadata $meta;
-    private readonly ToOneJoinBuilder $joins;
+    private readonly SchemaRegistry $schemas;
+    private readonly ToOneIncludeLoader $toOne;
     private readonly BuiltInFilterCompiler $builtInFilters;
     private readonly ToManyIncludeLoader $toMany;
     private readonly RowTransformer $transformer;
@@ -79,6 +83,8 @@ final class JsonApiQueryBuilder
     /** @var array<string, int|null> */
     private array $page = ['number' => 1, 'size' => 25];
     private ?string $groupBy = null;
+    /** @var list<string> */
+    private array $groupFields = [];
     /** @var array<string, mixed>|null */
     private ?array $having = null;
     private string $operation = 'index';
@@ -100,14 +106,15 @@ final class JsonApiQueryBuilder
         private readonly string $resourceClass,
         private readonly ?FilterRegistry $filterRegistry = null
     ) {
-        $schemas = new SchemaRegistry($config, $em);
+        $this->schemas = $schemas = new SchemaRegistry($config, $em);
         $this->schema = $schemas->of($resourceClass);
         $this->meta = $this->schema->metadata();
         $this->scope = new RowScope($this->schema, $conn);
-        $this->joins = new ToOneJoinBuilder($schemas, $this->schema);
         $this->builtInFilters = new BuiltInFilterCompiler($this->schema);
         $this->transformer = new RowTransformer($schemas);
-        $this->toMany = new ToManyIncludeLoader($conn, $schemas, $this->schema, $this->transformer);
+        $columns = new IncludedColumns($conn);
+        $this->toMany = new ToManyIncludeLoader($conn, $schemas, $this->schema, $columns, $this->transformer);
+        $this->toOne = new ToOneIncludeLoader($conn, $schemas, $columns, $this->transformer);
         $this->writer = new ResourceWriter($conn, $this->schema, $this->scope);
         $this->freshQueryBuilder();
     }
@@ -167,14 +174,23 @@ final class JsonApiQueryBuilder
         // Handle sparse fieldsets format: ['resourceType' => ['field1', 'field2']]
         // or simple format: ['field1', 'field2']
         if (!empty($fields) && is_array(reset($fields))) {
-            // Retain the whole map: the join builder and include loader
-            // narrow included resources with it.
+            // Retain the whole map: the include loaders narrow included
+            // resources with it.
             $this->sparseFields = $fields;
-            $resourceKey = $this->schema->configuredResourceKey();
-            /** @var list<string> $selected */
-            $selected = $resourceKey !== null && isset($fields[$resourceKey])
-                ? array_values($fields[$resourceKey])
-                : []; // No fields specified for this resource: use all fields
+            $requested = $fields[$this->schema->configuredResourceKey() ?? ''] ?? null;
+
+            if ($requested !== null) {
+                $this->schema->assertFieldset($requested);
+            }
+
+            // Without a fieldset for this resource every field is used. With
+            // one that names no attributes only the id is read, which is not
+            // an attribute itself.
+            $this->fields = $requested === null
+                ? []
+                : ($this->schema->selectableFields($this->sparseFields) ?: ['id']);
+
+            return $this;
         } else {
             /** @var list<string> $selected */
             $selected = array_values($fields);
@@ -248,6 +264,7 @@ final class JsonApiQueryBuilder
     public function group(string $field): self
     {
         $this->schema->assertFields([$field]);
+        $this->groupFields[] = $field;
         $column = $this->schema->columnName($field);
         if ($this->groupBy) {
             $this->groupBy .= ", {$this->alias}.{$column}";
@@ -258,6 +275,11 @@ final class JsonApiQueryBuilder
     }
 
     /**
+     * Filter an aggregate by a condition the application wrote.
+     *
+     * The condition becomes SQL text, so never build it from client input;
+     * pass values through `$bindings`.
+     *
      * @param array<string, mixed> $bindings
      */
     public function having(string $condition, array $bindings = []): self
@@ -447,6 +469,7 @@ final class JsonApiQueryBuilder
     private function executeIndex(): array
     {
         $this->guardAgainstGrouping();
+        $includes = IncludeTree::parse($this->includes, $this->schema, $this->schemas);
         $this->buildQuery();
         if ($this->debug) {
             return $this->debugOutput($this->bindParams(clone $this->qb));
@@ -456,10 +479,7 @@ final class JsonApiQueryBuilder
 
         $data = array_map(fn ($row) => $this->transformer->primary($row, $this->schema), $rawData);
 
-        // To-many linkage (and included data for requested rels) via separate IN-queries.
-        $toMany = $this->toMany->load(array_column($rawData, 'id'), $this->includes, $this->sparseFields);
-        $data = $toMany->attachTo($data);
-        $included = $toMany->resources();
+        [$data, $included] = $this->relate($data, $includes);
 
         if (!$this->withTotalCount) {
             return ['data' => $data, 'included' => $included];
@@ -482,6 +502,7 @@ final class JsonApiQueryBuilder
         if (!$this->id) {
             throw new InvalidArgumentException('ID required for show operation');
         }
+        $includes = IncludeTree::parse($this->includes, $this->schema, $this->schemas);
         $this->buildQuery();
         $this->qb->andWhere("$this->alias.id = :id")->setParameter('id', $this->id);
         if ($this->debug) {
@@ -497,15 +518,85 @@ final class JsonApiQueryBuilder
             return ['data' => null];
         }
 
-        $item = $this->transformer->primary($rawData, $this->schema);
-
-        $toMany = $this->toMany->load([$this->id], $this->includes, $this->sparseFields);
-        [$item] = $toMany->attachTo([$item]);
+        [[$item], $included] = $this->relate([$this->transformer->primary($rawData, $this->schema)], $includes);
 
         // A single resource is the `data` member itself, not a one-element
         // list — the same split every JSON:API implementation makes between a
         // resource document and a collection document.
-        return ['data' => $item, 'included' => $toMany->resources()];
+        return ['data' => $item, 'included' => $included];
+    }
+
+    /**
+     * Complete the primary resources with their to-many linkage, and collect
+     * the resources the client asked to include.
+     *
+     * @param list<array<string, mixed>>          $data
+     * @param array<string, array<string, mixed>> $includes See {@see IncludeTree::parse()}
+     *
+     * @return array{list<array<string, mixed>>, list<array<string, mixed>>} The primary and the included resources
+     */
+    private function relate(array $data, array $includes): array
+    {
+        $toMany = $this->toMany->load(array_column($data, 'id'), $includes, $this->sparseFields);
+        $data = $toMany->attachTo($data);
+
+        $found = $this->toOne->load($data, $this->schema, $includes, $this->sparseFields);
+
+        foreach ($toMany->resources() as $relationship => $resources) {
+            $target = $this->schemas->of($this->meta->getAssociationTargetClass($relationship));
+            $found = [
+                ...$found,
+                ...$resources,
+                ...$this->toOne->load($resources, $target, $includes[$relationship], $this->sparseFields),
+            ];
+        }
+
+        // A compound document holds one resource object per type and id, the
+        // primary resources included.
+        $type = $this->schema->resourceKey();
+        $primary = [];
+        foreach ($data as $resource) {
+            $primary[$type . ':' . $resource['id']] = true;
+        }
+
+        $included = [];
+        foreach ($found as $resource) {
+            $identifier = $resource['type'] . ':' . $resource['id'];
+            if (!isset($primary[$identifier])) {
+                $included[$identifier] ??= $this->withoutExcludedRelationships($resource, $resource['type']);
+            }
+        }
+
+        return [
+            array_map(fn (array $resource): array => $this->withoutExcludedRelationships($resource, $type), $data),
+            array_values($included),
+        ];
+    }
+
+    /**
+     * Drop the relationships a sparse fieldset does not name. Done last,
+     * because the include loaders follow their linkage.
+     *
+     * @param array<string, mixed> $resource
+     *
+     * @return array<string, mixed>
+     */
+    private function withoutExcludedRelationships(array $resource, string $type): array
+    {
+        if (!isset($this->sparseFields[$type], $resource['relationships'])) {
+            return $resource;
+        }
+
+        $resource['relationships'] = array_intersect_key(
+            $resource['relationships'],
+            array_flip($this->sparseFields[$type]),
+        );
+
+        if ($resource['relationships'] === []) {
+            unset($resource['relationships']);
+        }
+
+        return $resource;
     }
 
     /**
@@ -592,7 +683,7 @@ final class JsonApiQueryBuilder
         }
 
         throw new QueryParamMalformed(
-            $this->groupBy !== null ? 'group' : 'having',
+            $this->groupBy !== null ? 'groupBy' : 'having',
             'Grouping cannot be combined with an operation that returns resources: '
             . 'a grouped row has no id. Use count(), sum(), avg(), min() or max() '
             . 'to read an aggregate over a group.',
@@ -646,7 +737,12 @@ final class JsonApiQueryBuilder
     private function bindParams(QueryBuilder $qb): QueryBuilder
     {
         foreach ($this->params as $key => $value) {
-            $qb->setParameter($key, $value);
+            // A HAVING value is compared with an aggregate, which has no
+            // column type to convert to: bound as text, SQLite never matches
+            // it. Filters keep the default, where the column decides.
+            $isHavingInteger = is_int($value) && array_key_exists($key, $this->having['bindings'] ?? []);
+
+            $qb->setParameter($key, $value, $isHavingInteger ? ParameterType::INTEGER : ParameterType::STRING);
         }
 
         return $qb;
@@ -663,11 +759,6 @@ final class JsonApiQueryBuilder
         $this->params = [];
 
         $this->qb->select(...$this->buildSelect());
-
-        foreach ($this->joins->build($this->includes, $this->sparseFields, $this->alias) as $join) {
-            $this->qb->leftJoin($join['alias'], $join['table'], $join['joinAlias'], $join['condition']);
-            $this->qb->addSelect(...$join['select']);
-        }
 
         // Filters are applied to the query builder directly; only their
         // bindings come back.
@@ -716,9 +807,11 @@ final class JsonApiQueryBuilder
      */
     private function buildSelect(): array
     {
-        $select = [];
+        $fields = $this->fields ?: $this->schema->allowedFields();
+        // A resource object always has an id, asked for or not.
+        $select = in_array('id', $fields, true) ? [] : ["$this->alias.{$this->conn->quoteIdentifier('id')} AS id"];
 
-        foreach ($this->fields ?: $this->schema->allowedFields() as $field) {
+        foreach ($fields as $field) {
             $column = $this->schema->columnName($field);
             $select[] = "$this->alias.{$this->conn->quoteIdentifier($column)} AS $column";
         }
@@ -731,7 +824,7 @@ final class JsonApiQueryBuilder
             // ManyToOne and OneToOne (owning side) carry the foreign key here.
             if (($mapping['type'] & ClassMetadata::TO_ONE) && isset($mapping['joinColumns'])) {
                 $fkColumn = $mapping['joinColumns'][0]['name'] ?? $relationship . '_id';
-                $select[] = "$this->alias.{$this->conn->quoteIdentifier($fkColumn)} AS _rel_{$relationship}_id";
+                $select[] = "$this->alias.{$this->conn->quoteIdentifier($fkColumn)} AS {$this->conn->quoteIdentifier("_rel_{$relationship}_id")}";
             }
         }
 
@@ -841,6 +934,7 @@ final class JsonApiQueryBuilder
         $this->params = [];
         $this->page = ['number' => 1, 'size' => 25];
         $this->groupBy = null;
+        $this->groupFields = [];
         $this->having = null;
         $this->operation = 'index';
         $this->id = null;
@@ -859,8 +953,8 @@ final class JsonApiQueryBuilder
         }
 
         $queryParts = [];
-        if ($this->fields) {
-            $queryParts[] = "fields[$resourceKey]=" . implode(',', $this->fields);
+        foreach ($this->sparseFields ?: ($this->fields ? [$resourceKey => $this->fields] : []) as $type => $fields) {
+            $queryParts[] = "fields[$type]=" . implode(',', $fields);
         }
         if ($this->includes) {
             $queryParts[] = 'include=' . implode(',', $this->includes);
@@ -878,15 +972,8 @@ final class JsonApiQueryBuilder
             }
         }
         if ($this->groupBy) {
-            $queryParts[] = "group=$this->groupBy";
-        }
-        if ($this->having && $this->having['query']) {
-            $havingQuery = $this->having['query'];
-            foreach ($this->having['bindings'] as $key => $value) {
-                $havingQuery = str_replace(":$key", urlencode((string)$value), $havingQuery);
-            }
-            $havingQuery = str_replace(' ', '%20', $havingQuery);
-            $queryParts[] = "having=$havingQuery";
+            // No `having`: a client cannot send one, so a link must not.
+            $queryParts[] = 'groupBy=' . implode(',', $this->groupFields);
         }
         if ($this->sort) {
             $queryParts[] = 'sort=' . implode(',', $this->sort);

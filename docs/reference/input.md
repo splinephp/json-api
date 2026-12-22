@@ -10,7 +10,7 @@ Accepts both `application/vnd.api+json` and `application/json` bodies and normal
 
 ```php
 public function __construct()
-public function normalize(array $payload, string $contentType, string $expectedResourceType, ?LidRegistry $lids = null): array
+public function normalize(array $payload, string $contentType, string $expectedResourceType, ?LidRegistry $lids = null, ?string $expectedId = null, bool $allowClientId = true): array
 public function mergeData(array $normalizedData): array
 public function isJsonApiFormat(array $payload): bool
 public function detectContentType(string $contentTypeHeader): string
@@ -19,7 +19,7 @@ public function isSupported(string $contentType): bool
 
 | Method | Purpose |
 |--------|---------|
-| `normalize($payload, $contentType, $type, $lids)` | Returns `['attributes' => [...], 'relationships' => [...], 'id' => ?string, 'lid' => ?string]`. A JSON:API body whose `data.type` is missing or differs from `$type` throws `ResourceTypeConflict` (409). A relationship identifier carrying a `lid` is resolved through `$lids`, or throws `LidUnresolved` (400) without one. |
+| `normalize($payload, $contentType, $type, $lids, $expectedId, $allowClientId)` | Returns `['attributes' => [...], 'relationships' => [...], 'id' => ?string, 'lid' => ?string]`. A JSON:API body whose `data.type` is missing or differs from `$type` throws `ResourceTypeConflict` (409). A relationship identifier carrying a `lid` is resolved through `$lids`, or throws `LidUnresolved` (400) without one. With `$expectedId`, a JSON:API body that names another id or none throws `ResourceIdConflict` (409). With `$allowClientId` false, one that brings an id on a create throws `ClientGeneratedIdUnsupported` (403). |
 | `mergeData($normalized)` | Flattens the normalized structure into a single `[field => value]` array. |
 | `isJsonApiFormat($payload)` | True if the payload has a JSON:API `data` envelope. |
 | `detectContentType($header)` | Resolves a raw `Content-Type` header to a supported media type. |

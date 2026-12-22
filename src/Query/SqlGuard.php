@@ -40,7 +40,7 @@ final class SqlGuard
         '/\b(INFORMATION_SCHEMA|SYS)\b/i',
         '/-{2,}/',          // line comments
         '/\/\*.*?\*\//',    // block comments
-        '/\bUNION\b/i',
+        '/\b(SELECT|UNION|WITH)\b/i', // subselects reach other tables
         '/\bOR\b.*\b1\s*=\s*1\b/i', // the classic tautology
         '/;/',              // statement terminators
     ];
@@ -70,7 +70,11 @@ final class SqlGuard
 
     /**
      * A HAVING condition may hold aggregations, comparisons and parameter
-     * placeholders — nothing that could open a second statement.
+     * placeholders — nothing that could open a second statement or read
+     * another table.
+     *
+     * A second line of defence for a condition the application wrote itself.
+     * It does not make a condition from a client safe to use.
      */
     public static function isSafeHavingCondition(string $condition): bool
     {

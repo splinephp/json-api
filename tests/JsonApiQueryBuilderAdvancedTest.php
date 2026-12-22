@@ -8,9 +8,11 @@ use Doctrine\DBAL\Query\Expression\ExpressionBuilder;
 use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\ORM\EntityManager;
 use InvalidArgumentException;
+use Nyholm\Psr7\ServerRequest;
 use Spline\JsonApi\Exception\QueryParamMalformed;
 use Spline\JsonApi\JsonApiQueryBuilder;
 use Spline\JsonApi\JsonApiQueryParams;
+use Spline\JsonApi\JsonApiUrlParser;
 use Spline\JsonApi\Tests\Fixtures\Entity\Account;
 use Spline\JsonApi\Tests\Fixtures\Entity\Contact;
 use Spline\JsonApi\Tests\Fixtures\Entity\Organization;
@@ -481,8 +483,9 @@ class JsonApiQueryBuilderAdvancedTest extends TestCase
     {
         $uri = $this->makeQb()->group('firstName')->having('COUNT(*) >= 1')->buildUri();
 
-        $this->assertStringContainsString('group=', $uri);
-        $this->assertStringContainsString('having=', $uri);
+        $this->assertStringContainsString('groupBy=firstName', $uri);
+        // The parser accepts no having, so a link must not carry one.
+        $this->assertStringNotContainsString('having', $uri);
     }
 
     public function testInvalidFieldThrows(): void
@@ -541,6 +544,41 @@ class JsonApiQueryBuilderAdvancedTest extends TestCase
         $this->expectExceptionMessage('Invalid HAVING condition');
 
         $this->makeQb()->group('firstName')->having('COUNT(*) >= 1 UNION SELECT * FROM contacts')->operation('index')->get();
+    }
+
+    /**
+     * A subselect in HAVING reads any table the connection can, past every
+     * scope, so not even application code may put one there.
+     */
+    public function testHavingWithSubselectThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Invalid HAVING condition');
+
+        $this->makeQb()->having('COUNT(id) > 0 AND (SELECT COUNT(id) FROM accounts) = 1')->count();
+    }
+
+    /**
+     * The same attack through a URL, on the path that used to be open: parsed
+     * parameters applied to an aggregate. The condition never matches, so a
+     * count of anything but every row means the client's SQL ran.
+     */
+    public function testHavingFromTheUrlNeverReachesTheQuery(): void
+    {
+        $request = (new ServerRequest('GET', '/contacts'))
+            ->withQueryParams(['having' => ['query' => 'COUNT(id) < 0', 'bindings' => []]]);
+        $params = (new JsonApiUrlParser($this->config, rejectUnknownQueryParams: false))->parse($request, Contact::class);
+
+        $all = $this->makeQb()->count();
+
+        $this->assertGreaterThan(0, $all);
+        $this->assertSame($all, $this->makeQb()->applyParams($params)->count());
+    }
+
+    public function testHavingWrittenByTheApplicationStillFiltersAnAggregate(): void
+    {
+        $this->assertGreaterThan(0, $this->makeQb()->having('COUNT(*) >= :min', ['min' => 1])->count());
+        $this->assertSame(0, $this->makeQb()->having('COUNT(*) > :min', ['min' => 1000])->count());
     }
 
     public function testLikePatternTooLongThrows(): void

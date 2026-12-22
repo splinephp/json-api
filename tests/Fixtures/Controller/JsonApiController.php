@@ -16,6 +16,8 @@ use Spline\JsonApi\Document\JsonApiDocument;
 use Spline\JsonApi\Document\ResourceIdentifierObject;
 use Spline\JsonApi\Document\ResourceObject;
 use Spline\JsonApi\Exception\JsonApiExceptionInterface;
+use Spline\JsonApi\Exception\QueryParamMalformed;
+use Spline\JsonApi\Exception\ResourceNotFound;
 use Spline\JsonApi\Filter\FilterRegistry;
 use Spline\JsonApi\Filter\JsonApiFilterHandler;
 use Spline\JsonApi\Helpers\Str;
@@ -116,15 +118,25 @@ class JsonApiController
             return $this->operations($request);
         }
 
-        return match ($operation) {
-            'index' => $this->index($request, $entityClass),
-            'show' => $this->show($request, $entityClass, $id),
-            'create' => $this->create($request, $entityClass),
-            'update' => $this->update($request, $entityClass, $id),
-            'delete' => $this->delete($entityClass, $id),
-            'related' => $this->related($request, $entityClass, $id, $relationship),
-            default => $this->errorResponse('Operation not supported', 400),
-        };
+        try {
+            // "If an endpoint does not support the include parameter, it MUST
+            // respond with 400 Bad Request to any requests that include it."
+            if (!in_array($operation, ['index', 'show'], true) && isset($request->getQueryParams()['include'])) {
+                throw new QueryParamMalformed('include', 'This endpoint does not support include.');
+            }
+
+            return match ($operation) {
+                'index' => $this->index($request, $entityClass),
+                'show' => $this->show($request, $entityClass, $id),
+                'create' => $this->create($request, $entityClass),
+                'update' => $this->update($request, $entityClass, $id),
+                'delete' => $this->delete($entityClass, $id),
+                'related' => $this->related($request, $entityClass, $id, $relationship),
+                default => $this->errorResponse('Operation not supported', 400),
+            };
+        } catch (JsonApiExceptionInterface $e) {
+            return $this->exceptionResponse($e);
+        }
     }
 
     private function index(ServerRequestInterface $request, string $entityClass): ResponseInterface
@@ -161,9 +173,10 @@ class JsonApiController
         }
 
         $document->setData($resources);
+        $this->includeResources($document, $params, $result);
 
         // Add pagination meta
-        $lastPage = (int)ceil($total / $perPage);
+        $lastPage = max(1, (int)ceil($total / $perPage));
         $from = $total > 0 ? (($page - 1) * $perPage) + 1 : 0;
         $to = min($page * $perPage, $total);
 
@@ -189,7 +202,7 @@ class JsonApiController
         // Add path without query string and trailing slash
         $baseUrl .= rtrim($uri->getPath(), '/');
 
-        $queryString = $this->buildQueryString($params);
+        $queryString = $this->buildQueryString($request);
         $document->setLinks($this->buildPaginationLinks($baseUrl, $queryString, $page, $lastPage, $perPage));
 
         return $this->jsonApiResponse($document);
@@ -224,8 +237,27 @@ class JsonApiController
 
         $document = new JsonApiDocument();
         $document->setData($this->createResourceObject($item, $resourceKey));
+        $this->includeResources($document, $params, $result);
 
         return $this->jsonApiResponse($document);
+    }
+
+    /**
+     * A request with `include` gets the member even when nothing was found; a
+     * request without it does not.
+     *
+     * @param array<string, mixed> $result
+     */
+    private function includeResources(JsonApiDocument $document, JsonApiQueryParams $params, array $result): void
+    {
+        if ($params->include === []) {
+            return;
+        }
+
+        $document->setIncluded(array_map(
+            fn (array $item): ResourceObject => $this->createResourceObject($item, $item['type']),
+            $result['included'],
+        ));
     }
 
     private function create(ServerRequestInterface $request, string $entityClass): ResponseInterface
@@ -240,7 +272,7 @@ class JsonApiController
         $contentType = $request->getHeaderLine('Content-Type');
 
         // Normalize input based on content type (supports both JSON:API and plain JSON)
-        $normalized = $this->inputNormalizer->normalize($payload, $contentType, $resourceKey);
+        $normalized = $this->inputNormalizer->normalize($payload, $contentType, $resourceKey, allowClientId: false);
         $data = $this->inputNormalizer->mergeData($normalized);
 
         $entity = new $entityClass();
@@ -259,7 +291,9 @@ class JsonApiController
         $document = new JsonApiDocument();
         $document->setData($this->transformEntityToResourceObject($entity, $resourceKey, $entityClass));
 
-        return $this->jsonApiResponse($document, 201);
+        // The same address as the resource's own `self` link.
+        return $this->jsonApiResponse($document, 201)
+            ->withHeader('Location', $this->resourceUrl($resourceKey, (string)$entity->getId()));
     }
 
     private function update(ServerRequestInterface $request, string $entityClass, ?int $id): ResponseInterface
@@ -281,7 +315,7 @@ class JsonApiController
         $contentType = $request->getHeaderLine('Content-Type');
 
         // Normalize input based on content type (supports both JSON:API and plain JSON)
-        $normalized = $this->inputNormalizer->normalize($payload, $contentType, $resourceKey);
+        $normalized = $this->inputNormalizer->normalize($payload, $contentType, $resourceKey, expectedId: (string)$id);
         $data = $this->inputNormalizer->mergeData($normalized);
 
         $this->populateEntity($entity, $data, $entityClass);
@@ -484,9 +518,7 @@ class JsonApiController
 
         // Add self link
         if ($id) {
-            $resource->setLinks([
-                'self' => "/api/{$resourceKey}/{$id}"
-            ]);
+            $resource->setLinks(['self' => $this->resourceUrl($resourceKey, $id)]);
         }
 
         return $resource;
@@ -505,6 +537,10 @@ class JsonApiController
         $fields = $config['fields'] ?? [];
 
         foreach ($fields as $field) {
+            // `id` is a member of the resource object, not an attribute.
+            if ($field === 'id') {
+                continue;
+            }
             $getterMethod = 'get' . ucfirst($field);
             if (method_exists($entity, $getterMethod)) {
                 $value = $entity->$getterMethod();
@@ -522,43 +558,34 @@ class JsonApiController
 
         // Add self link
         if ($id) {
-            $resource->setLinks([
-                'self' => "/api/{$resourceKey}/{$id}"
-            ]);
+            $resource->setLinks(['self' => $this->resourceUrl($resourceKey, $id)]);
         }
 
-        // Build relationships
+        // Build relationships. Only `related` is linked: a `self` link would
+        // promise a /relationships/ endpoint, and there is none.
         foreach ($config['relationships'] ?? [] as $relationship) {
             $getterMethod = 'get' . ucfirst($relationship);
-            if (method_exists($entity, $getterMethod)) {
-                $relatedData = $entity->$getterMethod();
+            if (!method_exists($entity, $getterMethod)) {
+                continue;
+            }
 
-                // Handle single relationships
-                if ($relatedData && !$relatedData instanceof Collection) {
-                    $relatedClass = get_class($relatedData);
-                    $relatedResourceKey = $this->config[$relatedClass]['resource_key'] ?? Str::snake($this->getClassBasename($relatedClass));
-                    $relatedId = method_exists($relatedData, 'getId') ? (string)$relatedData->getId() : null;
+            $relatedData = $entity->$getterMethod();
+            $links = ['related' => $this->resourceUrl($resourceKey, $id) . "/{$relationship}"];
 
-                    $identifier = new ResourceIdentifierObject($relatedResourceKey, $relatedId);
-                    $links = [
-                        'self' => "/api/{$resourceKey}/{$id}/relationships/{$relationship}",
-                        'related' => "/api/{$resourceKey}/{$id}/{$relationship}"
-                    ];
-                    $resource->setToOneRelationship($relationship, $identifier, $links);
-                } elseif ($relatedData instanceof Collection) {
-                    // Handle collection relationships - add links
-                    $links = [
-                        'self' => "/api/{$resourceKey}/{$id}/relationships/{$relationship}",
-                        'related' => "/api/{$resourceKey}/{$id}/{$relationship}"
-                    ];
-                    $resource->setToManyRelationship($relationship, [], $links);
-                } else {
-                    $links = [
-                        'self' => "/api/{$resourceKey}/{$id}/relationships/{$relationship}",
-                        'related' => "/api/{$resourceKey}/{$id}/{$relationship}"
-                    ];
-                    $resource->setToOneRelationship($relationship, null, $links);
-                }
+            if ($relatedData instanceof Collection) {
+                // Not loaded here, so no linkage: an empty list would say
+                // that nothing is related.
+                $resource->setToManyRelationship($relationship, null, $links);
+            } elseif ($relatedData !== null) {
+                $relatedClass = $this->em->getClassMetadata(get_class($relatedData))->getName();
+                $relatedResourceKey = $this->config[$relatedClass]['resource_key'] ?? Str::snake($this->getClassBasename($relatedClass));
+                $resource->setToOneRelationship(
+                    $relationship,
+                    new ResourceIdentifierObject($relatedResourceKey, (string)$relatedData->getId()),
+                    $links,
+                );
+            } else {
+                $resource->setToOneRelationship($relationship, null, $links);
             }
         }
 
@@ -595,18 +622,12 @@ class JsonApiController
                     // Handle to-many relationship (array of IDs)
                     $collection = new \Doctrine\Common\Collections\ArrayCollection();
                     foreach ($value as $relatedId) {
-                        $relatedEntity = $this->em->getRepository($targetEntity)->find($relatedId);
-                        if ($relatedEntity) {
-                            $collection->add($relatedEntity);
-                        }
+                        $collection->add($this->relatedEntity($targetEntity, $relatedId));
                     }
                     $entity->$setterMethod($collection);
                 } elseif (!$isCollection && !is_array($value)) {
                     // Handle to-one relationship (single ID)
-                    $relatedEntity = $this->em->getRepository($targetEntity)->find($value);
-                    if ($relatedEntity) {
-                        $entity->$setterMethod($relatedEntity);
-                    }
+                    $entity->$setterMethod($this->relatedEntity($targetEntity, $value));
                 } else {
                     // Type mismatch: expecting collection but got single value or vice versa
                     throw new InvalidArgumentException(
@@ -624,6 +645,23 @@ class JsonApiController
             // Handle regular fields
             $entity->$setterMethod($value);
         }
+    }
+
+    /**
+     * "A server MUST return 404 Not Found when processing a request that
+     * references a related resource that does not exist."
+     *
+     * @param class-string $class
+     */
+    private function relatedEntity(string $class, int|string $id): object
+    {
+        return $this->em->getRepository($class)->find($id)
+            ?? throw new ResourceNotFound($this->config[$class]['resource_key'] ?? Str::snake($this->getClassBasename($class)), (string)$id);
+    }
+
+    private function resourceUrl(string $resourceKey, string $id): string
+    {
+        return "/api/{$resourceKey}/{$id}";
     }
 
     private function validationErrorResponse($violations): ResponseInterface
@@ -682,20 +720,10 @@ class JsonApiController
      */
     private function buildPaginationLinks(string $baseUrl, string $queryString, int $currentPage, int $lastPage, int $perPage): array
     {
-        $buildUrl = function (int $page) use ($baseUrl, $queryString, $perPage): string {
-            $params = [];
-
-            // Add page parameters
-            $params[] = "page[number]={$page}";
-            $params[] = "page[size]={$perPage}";
-
-            // Add other query parameters if present
-            if ($queryString) {
-                $params[] = $queryString;
-            }
-
-            return $baseUrl . '?' . implode('&', $params);
-        };
+        $buildUrl = static fn (int $page): string => $baseUrl . '?' . http_build_query(
+            ['page' => ['number' => $page, 'size' => $perPage]],
+            encoding_type: PHP_QUERY_RFC3986,
+        ) . ($queryString !== '' ? '&' . $queryString : '');
 
         return [
             'self' => $buildUrl($currentPage),
@@ -708,56 +736,15 @@ class JsonApiController
 
 
     /**
-     * Build query string from JSON:API params (excluding pagination)
-     *
-     * @param JsonApiQueryParams $params
-     * @return string
+     * The query the client sent, without its page: what the pagination links
+     * have to repeat.
      */
-    private function buildQueryString(JsonApiQueryParams $params): string
+    private function buildQueryString(ServerRequestInterface $request): string
     {
-        $queryParts = [];
+        $query = $request->getQueryParams();
+        unset($query['page']);
 
-        // Add filter parameters
-        if (!empty($params->filter)) {
-            foreach ($params->filter as $key => $value) {
-                if (is_array($value)) {
-                    foreach ($value as $operator => $val) {
-                        // Handle 'in' operator specially - it's an array of values
-                        if ($operator === 'in' && is_array($val)) {
-                            $queryParts[] = "filter[{$key}][{$operator}]=" . urlencode(implode(',', $val));
-                        } elseif ($operator === 'null' || $operator === 'not_null') {
-                            // null and not_null don't have values
-                            $queryParts[] = "filter[{$key}][{$operator}]=";
-                        } else {
-                            $queryParts[] = "filter[{$key}][{$operator}]=" . urlencode((string)$val);
-                        }
-                    }
-                } else {
-                    $queryParts[] = "filter[{$key}]=" . urlencode((string)$value);
-                }
-            }
-        }
-
-        // Add sort parameters
-        if (!empty($params->sort)) {
-            $queryParts[] = 'sort=' . urlencode(implode(',', $params->sort));
-        }
-
-        // Add include parameters
-        if (!empty($params->include)) {
-            $queryParts[] = 'include=' . urlencode(implode(',', $params->include));
-        }
-
-        // Add fields parameters
-        if (!empty($params->fields)) {
-            foreach ($params->fields as $type => $fields) {
-                if (is_array($fields)) {
-                    $queryParts[] = "fields[{$type}]=" . urlencode(implode(',', $fields));
-                }
-            }
-        }
-
-        return implode('&', $queryParts);
+        return http_build_query($query, encoding_type: PHP_QUERY_RFC3986);
     }
 
     public function getClassBasename(object|string $class): string
