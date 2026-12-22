@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -8 806 233" role="img" aria-labelledby="t">
+  <title id="t">Spline</title>
+  <path d="M396 111L256 192L116 111L116 215L256 296L396 215L396 319L256 400L116 319" transform="translate(-48 -50.4) scale(0.5260)" fill="none" stroke="#FFFFFF" stroke-width="43.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(212 0)">
+  <g fill="none" stroke="#FFFFFF" stroke-width="23" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M85 78C76 66 64 60 50 60C31 60 18 70 18 84C18 100 33 105 51 109C71 113 87 119 87 136C87 151 72 160 51 160C35 160 22 154 13 142"/>
+    <path d="M129 212V110A50 50 0 1 1 229 110A50 50 0 1 1 129 110"/>
+    <path d="M270 8V160"/>
+    <path d="M313 61V160"/>
+    <path d="M356 160V103A42 43 0 0 1 440 103V160"/>
+    <path d="M479 110H579A50 50 0 1 0 565 145"/>
+  </g>
+  <circle cx="313" cy="22" r="15" fill="#FFFFFF"/>
+  </g>
+</svg>
